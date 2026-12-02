@@ -12,7 +12,9 @@ A run that is given the baseline grades a finding INFO, "accepted (reviewed
 the same detector and for the same file, and the file is outside every git
 work tree (the engine enforces that; repo source is never accepted). A new
 value, the same value under another detector, and the same value in another
-file keep their full severity. Only SECRETS-KEY findings are eligible.
+file keep their full severity. A plugin-sync version suffix (`~gN`) on a
+directory is not another file: it is stripped for the comparison, so an
+acceptance survives a plugin update. Only SECRETS-KEY findings are eligible.
 
 What the baseline is: trusted local operator configuration. It is not proof
 that a human reviewed anything, and any process running as the same user can
@@ -93,8 +95,33 @@ def _digest(entry: dict) -> str:
     return value_hash(_canonical({k: v for k, v in entry.items() if k != "digest"}))
 
 
+# Claude Code's plugin sync renames a plugin version directory with a `~gN`
+# suffix and moves the previous copy into `plugins/.trash/<stamp>-…/`. Both
+# names are the same logical file, so a value the operator reviewed must keep
+# matching after an update instead of refiling at HIGH (task #2809): the
+# accepted three redaction fixtures came back six times, twice per sync, on
+# 2026-11-25. The suffix is stripped for comparison only — entries keep the
+# exact path they were accepted at.
+#
+# Only the version directory of a synced plugin is normalized, the segment the
+# sync renames: `plugins/synced/<account>/<name>~gN/...` (task #2831). Any
+# other `~gN` directory, and a file whose own name ends in `~gN`, is another
+# file, so a review accepted for one never covers the other, and `append`
+# stores a separate entry for each.
+_SYNCED_VERSION_DIR = re.compile(r"(?:^|(?<=/))(plugins/synced/[^/]+/[^/]+?)~g\d+(?=/)")
+
+
+def path_key(path: str) -> str:
+    """The comparison key for a file: its normalized path, with the plugin-sync
+    suffix (``~gN``) removed from a synced plugin's version directory."""
+    key = os.path.normpath(str(path))
+    if os.sep != "/":  # pragma: no cover - POSIX hosts only
+        return key
+    return _SYNCED_VERSION_DIR.sub(r"\1", key)
+
+
 def _file_key(root: str, path: str) -> str:
-    return os.path.normpath(os.path.join(root, path))
+    return path_key(os.path.join(root, path))
 
 
 @dataclass
@@ -113,7 +140,7 @@ class Baseline:
         """The newest entry covering a finding in ``file`` made of ``values``
         ((rule, sha256) pairs), or None unless every value is accepted there."""
         values = set(values)
-        known = self._index.get(os.path.normpath(str(file)))
+        known = self._index.get(path_key(str(file)))
         if not values or not known:
             return None
         if any(
@@ -125,7 +152,7 @@ class Baseline:
     def holds_file(self, file: Path | str) -> bool:
         """Whether the operator accepted any value in ``file``. A gating finding
         there is then a value that rotated or was added since (task #2419)."""
-        return bool(self._index.get(os.path.normpath(str(file))))
+        return bool(self._index.get(path_key(str(file))))
 
 
 def accepted_note(entry: dict) -> str:

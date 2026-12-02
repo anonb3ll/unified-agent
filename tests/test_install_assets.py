@@ -33,7 +33,6 @@ WORKFLOW_PARAMS = [
     pytest.param(path, id=name, marks=needs_exported_paths(path, repo=REPO_ROOT))
     for name, path in WORKFLOWS.items()
 ]
-needs_depot_mirror = needs_exported_paths(WORKFLOWS["depot"], repo=REPO_ROOT)
 
 
 def test_install_script_exists_and_is_executable():
@@ -273,7 +272,7 @@ class TestWorkflowInvariants:
         CI's protocol/client/web jobs build and test UI source on every PR, so
         re-running this ~30-minute gate for each UI edit only spends minutes.
         """
-        if workflow == WORKFLOWS["depot"]:  # the automatic copy since task #2533
+        if workflow == WORKFLOWS["github"]:  # the automatic copy since task #2873
             text = workflow.read_text()
             for path in ("packages/*/package.json", "packages/*/package-lock.json", "uv.lock"):
                 assert f"- {path}\n" in text
@@ -316,12 +315,11 @@ class TestWorkflowInvariants:
         assert "service.env" not in artifact_section
 
 
-@needs_depot_mirror
 def test_automatic_install_gate_triggers_on_installer_assets_after_merge():
     """Lean policy (#1787): the gate runs on main pushes that move the installer
     or its gate policy, and by hand on a release tag; never on a PR. The
-    automatic copy is Depot's since task #2533."""
-    doc = yaml.load(WORKFLOWS["depot"].read_text(), Loader=yaml.BaseLoader)
+    automatic copy is GitHub's again since task #2873."""
+    doc = yaml.load(WORKFLOWS["github"].read_text(), Loader=yaml.BaseLoader)
     assert set(doc["on"]) == {"push", "workflow_dispatch"}
     paths = doc["on"]["push"]["paths"]
     assert "install.sh" in paths and "deploy/install-gate/**" in paths

@@ -32,7 +32,6 @@ WORKFLOW_PARAMS = [
     pytest.param(path, id=name, marks=needs_exported_paths(path, repo=REPO_ROOT))
     for name, path in WORKFLOWS.items()
 ]
-needs_depot_mirror = needs_exported_paths(WORKFLOWS["depot"], repo=REPO_ROOT)
 
 
 def test_dockerfile_exists():
@@ -115,12 +114,11 @@ def test_github_docker_tells_release_cutters_to_dispatch_on_the_tag():
     assert "gh workflow run docker.yml --ref v<version>" in text
 
 
-@needs_depot_mirror
 def test_automatic_docker_trigger_skips_ui_source():
     """Task #1628: UI source edits are built by CI's web job; the image build
     fires on manifests and lockfiles, not on every packages/** change. The
-    automatic copy is Depot's since task #2533."""
-    text = WORKFLOWS["depot"].read_text()
+    automatic copy is GitHub's again since task #2873."""
+    text = WORKFLOWS["github"].read_text()
     for path in ("packages/*/package.json", "packages/*/package-lock.json", "uv.lock"):
         assert f"- {path}\n" in text
     for path in ("packages/protocol/**", "packages/client/**", "packages/web/**"):

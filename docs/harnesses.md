@@ -290,17 +290,29 @@ Safety properties, all enforced in the daemon:
 With `UA_EXECUTOR_BACKEND` unset, the daemon runs the agent's **own** headless
 command, chosen from the harness part of its label. Set the variable to override.
 
-| Backend | `UA_EXECUTOR_BACKEND` | Runs | Chosen by label ending |
+| Backend | `UA_EXECUTOR_BACKEND` | Runs (observable form; no prompt) | Chosen by label ending |
 |---|---|---|---|
 | Claude Code | `claude` | `claude -p --output-format stream-json --verbose` | `_Claude` |
 | OpenAI Codex CLI | `codex` | `codex exec --json` | `_Codex` |
 | Antigravity CLI | `agy` | `agy -p --output-format stream-json` | `_agy` |
 | Antigravity, interactive (opt-in) | `agy-interactive` | PTY-driven `agy` | Never automatic |
 | Cursor Agent CLI | `cursor` | `agent-with-hub -p --output-format stream-json --trust` | `_Cursor` |
-| GitHub Copilot CLI | `copilot` | `copilot-with-hub --output-format json --allow-all-tools -p` | `_Copilot` |
+| GitHub Copilot CLI | `copilot` | `copilot-with-hub --output-format json --allow-all-tools` | `_Copilot` |
 | Hermes Agent | `hermes` | `hermes --oneshot` | `_Hermes` |
-| Devin CLI | `devin` | `devin-with-hub --permission-mode accept-edits -p` | Exactly `agent-devin` |
+| Devin CLI | `devin` | `devin-with-hub --permission-mode accept-edits` | Exactly `agent-devin` |
 | Pi headless RPC (explicit alias) | `pi` | `pi_run_task` | Labels `pi`, `pi_worker` |
+
+The stored argv omits the prompt so task notes never leak it. At launch,
+`dispatch/routing.py:headless_argv` binds the prompt so a flag-looking value
+cannot become a CLI flag (task #1874): Claude and Cursor put it after `--`;
+Codex does the same and refuses prompt `-` (stdin); Cursor also refuses a
+single-word prompt that would dispatch as a `cursor-agent` subcommand
+(`logout`, `update`, …); Hermes uses `--oneshot=<prompt>`; Copilot
+`--prompt=<prompt>`; Devin `--print=<prompt>`. Agy still uses `-p` then the
+prompt token (`-p` already binds a flag-looking next token). Do not copy
+legacy Copilot/Devin `-p "<prompt>"` or a bare Hermes `--oneshot` plus a
+separate prompt token into a unit file: those forms are not what the
+executor launches.
 
 A `server_` label also accepts a lowercase harness part, such as `agent-server-agent2`.
 OpenCode has no executor backend and runs only through a device worker (see

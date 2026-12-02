@@ -1208,6 +1208,15 @@ The nightly sleep pass calls the same function before any LLM work. Human
 review is the Inbox note; `skill_review` runs only after a human authors a
 `SKILL.md`.
 
+Names come from one member's title, then publishable shared keywords, then
+a stable `cluster-<hash>` of member ids (task #2840). A title that would
+need redaction or that reads as an instruction never names a cluster;
+secret-shaped keywords never reach the proposal (task #2837). Excerpts are
+flattened to one bullet line. The first pass after a render-format bump
+rewrites an unlocked Inbox note; put `locked: true` on a note you have
+edited. Full contract:
+[memory-tasks-vault.md](memory-tasks-vault.md#skill-cluster-proposals-validate-and-hold).
+
 ---
 
 ## `unified-agent-tool-classification`
@@ -1225,8 +1234,8 @@ usage: unified-agent-tool-classification [-h] [--json] [--markdown] [--check]
 `PASS: 0 drift across N served tools: R REACHABLE, W WITHHELD, O OMITTED`
 and exits `0`. Without `--check`, `--json` / `--markdown` emit the full
 report; the default human summary is the four counts (including
-`UNCLASSIFIED`). Tests pin the served count at 186
-(`tests/test_tool_classification.py`).
+`UNCLASSIFIED`). Tests pin 201 served tools (124 REACHABLE, 26 WITHHELD,
+51 OMITTED) in `tests/test_tool_classification.py`.
 
 ```bash
 $ unified-agent-tool-classification

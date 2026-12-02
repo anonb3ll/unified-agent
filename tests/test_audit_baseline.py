@@ -107,6 +107,61 @@ def test_a_new_value_or_the_same_value_elsewhere_stays_high(tmp_path):
     assert gated(report["findings"], "high")
 
 
+def test_a_plugin_sync_version_suffix_keeps_the_accepted_value(tmp_path):
+    """#2809: Claude Code appends `~gN` to a plugin version directory on sync and
+    moves the previous copy into plugins/.trash. The accepted value must keep
+    matching the renamed file, or every plugin update refiles the same row."""
+    root = tmp_path / ".claude"
+    rel = "plugins/synced/owner_market/833bb33c/tests/redaction.test.ts"
+    tx._write(root, rel, f"api_key = '{ts._opaque(4)}'\n")
+    assert gated(run_audit(root)["findings"], "high")
+    assert _accept(root) == 0
+    assert not gated(_with_baseline(root)["findings"], "high")
+
+    versions = root / "plugins/synced/owner_market"
+    (versions / "833bb33c").rename(versions / "833bb33c~g2")
+    renamed = _with_baseline(root)
+    assert renamed["baseline"]["accepted"] == 1
+    assert not gated(renamed["findings"], "high")
+
+    # The suffix is the only thing normalized: another directory is another file.
+    (versions / "833bb33c~g2").rename(versions / "833bb33d")
+    assert gated(_with_baseline(root)["findings"], "high")
+
+
+def test_only_a_synced_plugin_version_directory_is_normalized():
+    """#2831: the suffix is stripped from the version directory of a synced
+    plugin alone, not from every segment of every path."""
+    synced = "/h/.claude/plugins/synced/acct"
+    assert bl.path_key(f"{synced}/833bb33c~g2/tests/x.ts") == f"{synced}/833bb33c/tests/x.ts"
+    assert bl.path_key(f"{synced}/tavily~g12/a.py") == f"{synced}/tavily/a.py"
+    for kept in (
+        "/a/833bb33c~g2/tests/x.ts",  # not a synced plugin
+        f"{synced}/833bb33c~gx/tests/x.ts",  # not a numeric suffix
+        f"{synced}/833bb33c/tests~g2/x.ts",  # a directory below the version
+        f"{synced}/833bb33c/x.ts~g2",  # a file's own name
+        f"{synced}/833bb33c~g2",  # the version path itself is no file in it
+        "/h/myplugins/synced/acct/833bb33c~g2/x.ts",
+    ):
+        assert bl.path_key(kept) == kept
+
+
+def test_an_unrelated_sync_suffixed_directory_is_another_file(tmp_path):
+    """#2831: a review accepted in `notes/config` must not also cover the same
+    value in `notes/config~g2`, and accepting that file stores its own entry."""
+    root = tmp_path / ".claude"
+    line = f"api_key = '{ts._opaque(5)}'\n"
+    tx._write(root, "notes/config/app.env", line)
+    assert _accept(root) == 0
+    for rel in ("notes/config~g2/app.env", "notes/config/app.env~g2"):
+        tx._write(root, rel, line)
+        assert gated(_with_baseline(root)["findings"], "high"), rel
+    assert _accept(root) == 0
+    paths = sorted(e["path"] for e in _entries())
+    assert paths == ["notes/config/app.env", "notes/config/app.env~g2", "notes/config~g2/app.env"]
+    assert not gated(_with_baseline(root)["findings"], "high")
+
+
 def test_the_same_value_under_another_rule_keeps_its_severity(tmp_path):
     value = ts._opaque(3)
     root = _codex(tmp_path, _jwk_text(value))

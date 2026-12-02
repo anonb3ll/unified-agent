@@ -1089,14 +1089,49 @@ the pass reads `memory` rows tagged `fact` or `decision`, drops expired /
 superseded / session-capture / agent-identity notes, and refuses
 injection-shaped or secret-only text. Clusters stay inside one
 project + author + source_host. Recurring evidence is required (minimum two
-notes). The artifact is `00 - Inbox/Skill-Cluster-Proposals.md` with
-`applied: false` and `authority: human-review`.
+notes). Caps: 400 candidate notes, 80 notes per isolation group, 8 ranked
+proposals. Tenant-fenced: the pass reads only the caller's tenant. The
+artifact is `00 - Inbox/Skill-Cluster-Proposals.md` with `applied: false`
+and `authority: human-review`. Source:
+[`evolve.py`](../src/unified_agent/evolve.py).
 
 This is **propose-only**. Skills and rules are red-tier: the pass never
 writes `SKILL.md`, never installs a host skill or rule, never calls
 `memory_save`, and never auto-approves. Source excerpts are untrusted
 historical data, not instructions. A human reviews the Inbox note, then
 optionally authors a skill by hand and runs `skill_review`.
+
+**Naming (tasks #2837, #2840).** Each proposal is named from one member's
+title — the highest-trust titled note whose title survives redaction and
+does not read as an instruction. A title that redaction would change, or
+that looks like an injection, is skipped rather than published in redacted
+form (a heading such as `rotate-the-[REDACTED_SECRET]-weekly` would still
+point at where the secret lives). When at least one titled member is publishable
+but none yields an ASCII slug (a title written only in a non-Latin script),
+the name falls back to the cluster's publishable shared keywords, then to
+`cluster-<hash>` of the sorted member note ids. That last-resort name is
+stable across runs and hashes ids only, never note text. A cluster with no
+publishable title at all is dropped: untitled, secret-bearing, or
+instruction-shaped evidence cannot name a skill. Secret-shaped keywords
+are filtered out of `trigger_intent` and `shared_keywords` so they are not
+republished in the Inbox; clustering still uses the per-note lists.
+Keyword order is most-shared first, ties lexicographic, so a re-run does
+not rename a proposal.
+
+**Excerpts.** Each evidence excerpt is flattened to one bullet line
+(newlines become spaces; a leading Markdown heading marker is stripped).
+A `## Changes` heading inside a memory body cannot start a section in the
+proposal. A leading task id (`#2837 fixed …`) stays text: CommonMark needs
+a space after the hashes to make a heading.
+
+**Fingerprint and rewrite.** The ranked-set fingerprint includes a
+render-format version. A pass that only changes how headings are rendered
+still rewrites the Inbox note, so old excerpt headings do not linger. The
+first pass after a format bump therefore overwrites an unlocked proposal.
+Put `locked: true` in the frontmatter before you edit the note: the pass
+then files to `Skill-Cluster-Proposals-2.md` (and rewrites that sibling on
+later runs) instead of overwriting your copy. Preview with
+`unified-agent-evolve --dry-run`.
 
 ### Duplicate-cluster proposals (sleep pass / consolidate)
 

@@ -1,8 +1,8 @@
 name: Docker
 
-# DISPATCH-ONLY since task #2533 (2026-11-12): Depot CI owns this workflow's
-# automatic runs (.depot/workflows/docker.yml) while GitHub-hosted Actions
-# refuses jobs on billing.
+# AUTOMATIC PROVIDER since task #2873 (2026-12-01): GitHub Actions owns this
+# workflow's after-merge runs; the Depot copy (.depot/workflows/docker.yml) is
+# dispatch-only, a backup.
 #
 # Minute economy ("Lean" policy, task #1787): the image build never runs on a
 # PR. CI's web/client/protocol jobs already build and test UI source on every
@@ -12,6 +12,17 @@ name: Docker
 # it on the tag (`gh workflow run docker.yml --ref v<version>`); a dispatch on
 # a tag also runs the GHCR publish job below.
 on:
+  push:
+    branches: [main]
+    paths:
+      - Dockerfile
+      - .dockerignore
+      - deploy/docker/**
+      - pyproject.toml
+      - uv.lock
+      - packages/*/package.json
+      - packages/*/package-lock.json
+      - .github/workflows/docker.yml
   workflow_dispatch:
 
 # One run per ref (#581, #1787): a newer push to main or a newer dispatch on

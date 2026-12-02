@@ -1,3 +1,11 @@
+> **Development has moved to
+> [anonb3ll/unified-agent](https://github.com/anonb3ll/unified-agent).**
+> The `stable-2026-11-23` release is the last snapshot exported from this
+> history — public commit `4ff544ad`, exported from private commit `a04548ef`,
+> verified tree `531e4622`. Issues, pull requests and CI belong in the public
+> repository; this one is kept for history and **will be archived** once the
+> hub, pr-watch and Approval Ledger bindings point at the public repo.
+
 <div align="center">
 
 # unified-agent

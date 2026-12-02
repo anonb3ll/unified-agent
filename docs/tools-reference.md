@@ -2461,6 +2461,23 @@ not sit above the per-agent cap, because the fleet warning then fires at the
 same claim as the per-agent refusal and carries no information — the drift that
 let production run 20 while the docs said 2.
 
+`gateway_decision_ledger` (task #2711) is this hub process's recent
+`agent.gateway.decision` write health (`gateway.decision_write_health`). It
+does not scan the database.
+
+| Status | Meaning |
+|---|---|
+| `DEGRADED` | A decision write failed in the last five minutes. The detail names the SQLite error name or exception type, never SQL or exception text |
+| `LIVE` | A decision write committed in this process, and none failed in that window |
+| `UNKNOWN` | No committed decision write has been observed since this process started |
+
+A mutating registered call whose evidence cannot be written raises
+`gateway.LedgerWriteError` and tells the caller not to retry automatically.
+`task_add` and inbox read-receipts (`coordination_manage` mark-read) prepare
+that evidence in the same SQLite transaction as the mutation; a prepare
+failure rolls the caller transaction back. See
+[troubleshooting](troubleshooting.md#decision-ledger-write-failed).
+
 `package_checkout` (task #1944) is the other "this process is not running the
 code you think it is" row. It reads files only: this process's
 `unified_agent` import path, and the main checkout's shared `.venv` editable
@@ -3937,12 +3954,30 @@ Cluster high-trust promoted memories into ranked skill-outline candidates
 notes at the ECC instinct confidence floor (`UA_MEMORY_INJECT_CONFIDENCE_THRESHOLD`,
 default 0.7), isolates by project/author/source_host, and clusters with
 lexical Jaccard plus embedding cosine when embeddings exist. One-note
-clusters are dropped. Writes `00 - Inbox/Skill-Cluster-Proposals.md` with
-explainable evidence ids/scores. Never calls `memory_save`, never writes
-`SKILL.md` or host skill/rule directories, never auto-approves. Idempotent
-per ranked-set fingerprint; changed evidence refreshes the same path.
-`dry_run=True` returns markdown without writing. Nightly
-`unified-agent-sleep-pass` calls the same pass before any LLM work.
+clusters are dropped. Caps: 400 candidate notes, 80 notes per isolation
+group, 8 ranked proposals. Tenant-fenced.
+
+**Name.** The suggested name comes from one member's title. A title that
+redaction would change, or that reads as an instruction, is skipped rather
+than published. When at least one titled member is publishable but none yields an
+ASCII slug (a non-Latin title, task #2840), the name falls back to the
+cluster's publishable shared keywords, then to `cluster-<hash>` of the
+sorted member note ids. A cluster with no publishable title is dropped.
+Secret-shaped keywords never reach `trigger_intent` or `shared_keywords`
+(task #2837).
+
+**Render.** Each evidence excerpt is one bullet line, so a `##` heading in
+a memory body cannot split the proposal. The ranked-set fingerprint includes
+a render-format version: a heading-only fix still rewrites the Inbox note.
+A note with `locked: true` is left alone; the pass files a sibling instead.
+
+Writes `00 - Inbox/Skill-Cluster-Proposals.md` with explainable evidence
+ids/scores. Never calls `memory_save`, never writes `SKILL.md` or host
+skill/rule directories, never auto-approves. Idempotent per ranked-set
+fingerprint; changed evidence refreshes the same path. `dry_run=True`
+returns markdown without writing. Nightly `unified-agent-sleep-pass` calls
+the same pass before any LLM work. See
+[memory-tasks-vault.md](memory-tasks-vault.md#skill-cluster-proposals-validate-and-hold).
 
 - **Returns:** `{written, dry_run, applied: false, path, proposal_count, ...}`.
 - **Errors:** vault disabled on a non-dry write.

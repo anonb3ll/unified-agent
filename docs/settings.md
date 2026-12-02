@@ -191,6 +191,21 @@ unified-agent settings unset paths.vault
 unified-agent settings check           # exit 1 on unknown keys or bad values
 ```
 
+A mistyped section or key gets a "did you mean …?" hint from the typed schema
+(`settings.unknown_keys`, task #1805). The same helper feeds three places:
+
+- `unified-agent init` refuses the save (exit 2) and leaves the file unchanged.
+- `unified-agent settings check` prints `warning: unknown setting …` (or
+  `unknown settings section …`) and exits 1. A `schema_version` mismatch is an
+  error and exits 2 (the file is `schema_version = 1` today).
+- Hub startup warns `ua-settings: [Warning] …; skipped` and still applies the
+  known keys. A `schema_version` mismatch ignores the whole file rather than
+  applying it (`ua-settings: [Warning] …; ignoring settings file`); the hub
+  still starts on code defaults.
+
+`[env]` is free-form and is not checked here. `settings set` of an unknown
+typed key refuses with `see unified-agent settings keys`.
+
 `unified-agent init` accepts `--operator-name`, `--operator-label`,
 `--workspace`, `--vault` and `--interactive`, and writes the file for you.
 
