@@ -15,7 +15,7 @@ import re
 import subprocess
 import zlib
 from collections import ChainMap
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Container, Iterable, Mapping
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path, PurePosixPath
@@ -169,34 +169,185 @@ JWK_MEMBER_MESSAGE_PREFIX = "possible JWK private member "
 # Files whose job is to hold secrets or machine-generated hashes.
 SECRET_SCAN_SKIP = re.compile(r"(^|/)(\.env[^/]*|.*\.lock|package-lock\.json|.*\.min\.js)$")
 
+# Redaction fixtures (task #2809). A test that proves a redactor masks a value
+# writes that value and then asserts it is gone: a `redact(...)` call holding
+# `s3cret`, followed by `expect(result).not.toContain("s3cret")`. The value is
+# the test's own input, yet it was reported as a live credential every time the
+# vendored plugin that owns it synced, refiling the same reviewed row (#2756,
+# #2780, #2805). A nearby negative assertion naming the same literal now grades
+# the finding low: still in the report, no longer failing the gate.
+#
+# Bounds keep this from becoming a way to hide a real key (PR #1643 review,
+# H1/H2, rounds 3-4):
+# - the file must be a test (FIXTURE_PATH_RX): a fixture is a test's input, and
+#   a comment in `src/app/config.py` is not a test;
+# - the hit's own line is never its own alibi, and neither is any other line
+#   that carries a secret, so two hit lines cannot clear each other;
+# - the assertion must be code that takes the value as a quoted argument in a
+#   negative position (`not.toContain("v")`, `assertNotIn("v", …)`,
+#   `assert "v" not in`, `assert!(!….contains("v"))`). A `#`/`//` comment to the
+#   end of its line, or a single-line string, that merely mentions one does not
+#   qualify, and a positive `contains("v")` never does;
+# - every match of every pattern on the hit line is judged, so a short decoy
+#   cannot hide a second value there;
+# - a vendor credential shape never downgrades, whatever the file says: an AWS
+#   key id is 20 characters and a Slack token 15, so a length cap alone cannot
+#   carry this rule.
+FIXTURE_MAX_CHARS = 24
+FIXTURE_WINDOW = 10
+FIXTURE_SEVERITY = "low"
+FIXTURE_SUFFIX = " (asserted absent in the same file: a redaction fixture)"
+FIXTURE_FIX = (
+    "the file asserts this value is absent from a result, so it is a redaction fixture: "
+    "no action; a live credential still needs rotating and purging from git history"
+)
+
+FIXTURE_PATH_RX = re.compile(
+    r"(?:^|/)(?:tests?|__tests__)/"
+    r"|(?:^|/)test_[^/]+\.py$"
+    r"|(?:^|/)[^/]+_test\.(?:py|rs|ts|tsx|js|jsx|go|rb|java|kt)$"
+    r"|(?:^|/)[^/]+\.(?:test|spec)\.[cm]?[jt]sx?$"
+)
+
+# Vendor credential shapes: never a fixture, however the file talks about them.
+VENDOR_KEY_RX = re.compile(
+    r"^(?:AKIA|ASIA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA|ABIA|ACCA|gh[pousr]_|github_pat_"
+    r"|xox[abprs]-|hooks\.slack\.com/services/|sk-|sk_live_|sk_test_|rk_live_|rk_test_"
+    r"|AIza|glpat-|xapp-|eyJ)"
+)
+
+# Each template must consume the value as a quoted argument in a negative
+# position; `{q}` is filled with the escaped, quoted token. Every quantifier is
+# bounded and the token sits next to its anchor: an unbounded gap before the
+# token backtracked quadratically on a long line of repeated `assert` (PR #1643
+# review, M2).
+NEGATIVE_ASSERTION_TEMPLATES = (
+    # JS/TS: expect(x).not.toContain("v"), and the same matcher family.
+    r"not\s*\.\s*(?:toContain|toInclude|toMatch|toEqual|toStrictEqual)\s*\(\s*{q}",
+    # unittest: assertNotIn("v", ...), assertNotRegex(...), assertNotContains(...).
+    r"assertNot(?:In|Regex|Contains)\s*\(\s*{q}",
+    # pytest/plain: assert "v" not in result. The token is the assert's own
+    # operand, so a `"v" not in` message on a positive assert does not qualify.
+    # Whitespace is bounded on purpose: `\s*\(?\s*` split a long run (with no
+    # `(`) every way it could, quadratic at 20k spaces (PR #1643 round 4).
+    r"\bassert[ \t]{{0,8}}(?:\([ \t]{{0,8}})?{q}[ \t]+not[ \t]+in\b",
+    # Rust: assert!(!out.contains("v")). The `!` must open the contains()
+    # expression, so `assert!(!a.is_empty() && b.contains("v"))` stays positive.
+    r"assert!\s*\(\s*!\s*[A-Za-z_$][\w.$\[\]'\"()]*\s*\.\s*contains\s*\(\s*{q}",
+    # JS: assert(!out.includes("v")), inside an assertion rather than a bare `if`.
+    r"\bassert\s*\(\s*!\s*[A-Za-z_$][\w.$\[\]'\"()]*\s*\.\s*(?:includes|contains)\s*\(\s*{q}",
+)
+
+
+def _assertion_patterns(token: str) -> tuple[re.Pattern[str], ...]:
+    quoted = "|".join(re.escape(q + token + q) for q in ('"', "'", "`"))
+    arg = f"(?:{quoted})"
+    return tuple(re.compile(template.format(q=arg)) for template in NEGATIVE_ASSERTION_TEMPLATES)
+
+
+def _match_starts_code(line: str, start: int) -> bool:
+    """Whether ``start`` names code on ``line``.
+
+    A comment, or a string that merely holds the call, is not an assertion (PR
+    #1643 review): the scanner walks the line tracking quote state, so a match
+    that begins inside a literal or after ``#``/``//`` is rejected.
+    """
+    quote = ""
+    i = 0
+    while i < start:
+        ch = line[i]
+        if quote:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == quote:
+                quote = ""
+        elif ch in "\"'`":
+            quote = ch
+        elif ch == "#" or (ch == "/" and line[i + 1 : i + 2] == "/"):
+            return False
+        i += 1
+    return not quote
+
+
+def _asserted_absent(
+    lines: list[str], index: int, value: str, relpath: str, hit_lines: Container[int]
+) -> bool:
+    """Whether ``relpath`` is a test that asserts ``value`` is absent near ``index``.
+
+    ``index`` is the 0-based position of the line the finding was reported on;
+    that line is excluded, so a hit can never be its own alibi. Every other line
+    that carries a secret is excluded too, so two hits cannot clear each other by
+    each holding the other's assertion.
+    """
+    token = value.strip().strip("\"'")
+    if not token or len(token) > FIXTURE_MAX_CHARS or VENDOR_KEY_RX.match(token):
+        return False
+    if not FIXTURE_PATH_RX.search(relpath.replace(os.sep, "/")):
+        return False
+    patterns = _assertion_patterns(token)
+    low = max(0, index - FIXTURE_WINDOW)
+    high = min(len(lines), index + FIXTURE_WINDOW + 1)
+    for pos in range(low, high):
+        if pos == index or pos in hit_lines:
+            continue
+        line = lines[pos]
+        for pattern in patterns:
+            match = pattern.search(line)
+            if match and _match_starts_code(line, match.start()):
+                return True
+    return False
+
 
 def check_secrets(relpath: str, text: str):
     if SECRET_SCAN_SKIP.search(relpath):
         return
-    found_lines = set()
-    for i, line in enumerate(text.splitlines(), 1):
+    lines = text.splitlines()
+    # Every match of every pattern on a line, because the first one is not the
+    # whole line: a short decoy first in the line used to hide any second value
+    # on it, since only that first match was judged (PR #1643 review, H1).
+    hits: dict[int, dict[str, str]] = {}
+    for i, line in enumerate(lines):
+        values: dict[str, str] = {}
         for name, rx in (*SECRET_PATTERNS, *_SHARED_SECRET_SHAPES):
-            m = rx.search(line)
-            if not m:
-                continue
-            value = m.groupdict().get("val") or m.group(0)
-            if _is_placeholder(value, m.group(0)):
-                continue
-            yield Finding(
-                rule="SECRETS-KEY",
-                severity="high",
-                path=relpath,
-                line=i,
-                message=f"possible {name}{IN_SOURCE_SUFFIX}: {_mask(value)}",
-                fix="move the credential to an environment variable or secret store, "
-                "rotate it, and purge it from git history",
-            )
-            found_lines.add(i)
-            break  # one finding per line is enough
+            for match in rx.finditer(line):
+                value = match.groupdict().get("val") or match.group(0)
+                if _is_placeholder(value, match.group(0)):
+                    continue
+                values.setdefault(value, name)
+        if values:
+            hits[i] = values
+    for i, values in hits.items():
+        # Membership in the dict is membership in its keys: no extra set, and no
+        # quadratic rescan for the alibi exclusion.
+        excused = {value: _asserted_absent(lines, i, value, relpath, hits) for value in values}
+        hidden = [value for value, ok in excused.items() if not ok]
+        fixture = not hidden
+        # One finding per line is enough, but it names a value that is not
+        # excused as a fixture when the line holds one.
+        value = hidden[0] if hidden else next(iter(values))
+        yield Finding(
+            rule="SECRETS-KEY",
+            severity=FIXTURE_SEVERITY if fixture else "high",
+            path=relpath,
+            line=i + 1,
+            message=(
+                f"possible {values[value]}{IN_SOURCE_SUFFIX}: {_mask(value)}"
+                f"{FIXTURE_SUFFIX if fixture else ''}"
+            ),
+            fix=FIXTURE_FIX
+            if fixture
+            else (
+                "move the credential to an environment variable or secret store, "
+                "rotate it, and purge it from git history"
+            ),
+        )
     # JWK names are generic: inspect the complete object (including multiline
     # JSON), with ownership kept in this existing hardcoded-secret rule.
     from ..telemetry.jwk import audit_span, private_members
 
+    found_lines: set[int] = set()
+    found_lines.update(i + 1 for i in hits)
     members = private_members(text, coarse=False)
     if not members:
         return
@@ -1630,7 +1781,14 @@ def _is_benign_base64_shape(blob: str) -> bool:
 
 
 # A URL in a document: scheme, then everything up to whitespace or a quote.
-_URL_RX = re.compile(r"\b[a-z][a-z0-9+.-]*://[^\s<>\"'`]+", re.IGNORECASE)
+# The scheme is bounded and possessive (task #2814, as #1994 did for
+# redaction): an unbounded scheme rescanned a long `a-a-a-...` run from each
+# word boundary in it, quadratic in the run (8.6 s for 20k repeats). Scheme
+# characters never include ':', so possessive changes nothing, and every match
+# whose scheme is at most 32 characters is the same match as before. The `\b`
+# anchor stays: a match here exempts content from the base64 rule, so this
+# pattern must not start matching anywhere the old one did not.
+_URL_RX = re.compile(r"\b[a-z][a-z0-9+.-]{0,31}+://[^\s<>\"'`]+", re.IGNORECASE)
 _HEX_TEXT_RUN_RX = re.compile(r"[0-9a-fA-F]{32,}")
 
 

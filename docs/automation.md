@@ -1066,23 +1066,31 @@ child can still run `uv` / `ruff` (task #505). Codex additionally passes
 worktree cwd.
 
 When `UA_EXECUTOR_BACKEND` is unset, the daemon runs that agent's **own**
-headless CLI (Claude Code `-p`, Codex `exec`, Agy `-p`, Cursor `agent -p` via
-`agent-with-hub`, Copilot `copilot -p` via `copilot-with-hub`, Hermes
-`--oneshot`, Devin `-p` via `devin-with-hub`). `pi` remains an explicit alias
+headless CLI (Claude Code `-p`, Codex `exec`, Agy `-p`, Cursor via
+`agent-with-hub`, Copilot via `copilot-with-hub`, Hermes `--oneshot`, Devin
+via `devin-with-hub`). `pi` remains an explicit alias
 only — it is not the default, and it must not be used to wear another agent's
 label.
 
-| Backend | `UA_EXECUTOR_BACKEND` | Runs | Registry `kind` |
-|---|---|---|---|
-| Claude Code | `claude` (or unset + `agent-claude`) | `claude -p --output-format stream-json --verbose` | `claude_run` |
-| OpenAI Codex CLI | `codex` (or unset + `agent-codex`) | `codex exec --json` | `codex_run` |
-| Antigravity CLI | `agy` (or unset + `agent-agy`) | `agy -p --output-format stream-json` | `agy_run` |
-| Antigravity interactive (opt-in) | `agy-interactive` | PTY-driven `agy` (pexpect; tmux fallback) | `agy_interactive_run` |
-| Cursor Agent CLI | `cursor` (or unset + `agent-cursor`) | `agent-with-hub -p --output-format stream-json --trust` | `cursor_run` |
-| GitHub Copilot CLI | `copilot` (or unset + `agent-copilot`) | `copilot-with-hub --output-format json --allow-all-tools -p` | `copilot_run` |
-| Hermes Agent | `hermes` (or unset + `agent-hermes`) | `hermes --oneshot` | `hermes_run` |
-| Devin CLI | `devin` (or unset + `agent-devin`) | `devin-with-hub --permission-mode accept-edits -p "<prompt>"` | `devin_run` |
-| Pi Headless RPC (explicit alias) | `pi` | `pi_run_task` | `pi_run` |
+The table is the **observable** argv (`headless_argv` with no prompt): stored
+notes never include the task text. The runtime form binds the prompt so it
+cannot be parsed as a flag (task #1874, `dispatch/routing.py:headless_argv`).
+
+| Backend | `UA_EXECUTOR_BACKEND` | Runs (observable) | Prompt binding | Registry `kind` |
+|---|---|---|---|---|
+| Claude Code | `claude` (or unset + `agent-claude`) | `claude -p --output-format stream-json --verbose` | `--` then the prompt | `claude_run` |
+| OpenAI Codex CLI | `codex` (or unset + `agent-codex`) | `codex exec --json` | `--` then the prompt; prompt `-` refused | `codex_run` |
+| Antigravity CLI | `agy` (or unset + `agent-agy`) | `agy -p --output-format stream-json` | `-p` then the prompt token | `agy_run` |
+| Antigravity interactive (opt-in) | `agy-interactive` | PTY-driven `agy` (pexpect; tmux fallback) | PTY, not this argv | `agy_interactive_run` |
+| Cursor Agent CLI | `cursor` (or unset + `agent-cursor`) | `agent-with-hub -p --output-format stream-json --trust` | `--` then the prompt; a single-word prompt is refused | `cursor_run` |
+| GitHub Copilot CLI | `copilot` (or unset + `agent-copilot`) | `copilot-with-hub --output-format json --allow-all-tools` | `--prompt=<prompt>` | `copilot_run` |
+| Hermes Agent | `hermes` (or unset + `agent-hermes`) | `hermes --oneshot` | `--oneshot=<prompt>` | `hermes_run` |
+| Devin CLI | `devin` (or unset + `agent-devin`) | `devin-with-hub --permission-mode accept-edits` | `--print=<prompt>` | `devin_run` |
+| Pi Headless RPC (explicit alias) | `pi` | `pi_run_task` | RPC, not this argv | `pi_run` |
+
+Do not put Copilot `-p`, Devin `-p`, or a separate Hermes `--oneshot`
+prompt token in a unit file. Cursor refuses a one-word prompt because
+`cursor-agent` would still dispatch it as a subcommand after `--`.
 
 **Agy CLI pitfalls (task #1158 / #1172).** Always launch with
 `agy -p "<prompt>" --output-format stream-json` (`-p` before `--output-format`).
@@ -1218,7 +1226,8 @@ destination `~/.local/bin`). None of these backends inject an API key. Do not po
 SDK as a stand-in for a missing persona.
 
 **agent-devin registration.** Identity label: `agent-devin`; invocation:
-`devin-with-hub --permission-mode accept-edits -p "<prompt>"`; MCP servers:
+`devin-with-hub --permission-mode accept-edits --print=<prompt>` (task #1874;
+`-p` does not bind a flag-looking prompt); MCP servers:
 `unified-agent` and `gbrain`. `devin-with-hub` reads `~/.devin/unified-agent-token`
 (override with `UA_DEVIN_TOKEN_FILE`) and exports it as `UA_AGENT_BEARER_TOKEN`
 before exec'ing `devin`, isolating the child from whatever bearer the launching
@@ -1226,9 +1235,9 @@ parent process carries — defense-in-depth: `~/.config/devin/mcp_config.json`
 today bakes agent-devin's token as a static header rather than reading
 `UA_AGENT_BEARER_TOKEN` from env, so this wrapper protects against that config
 ever being regenerated to interpolate the env var the way Cursor's and
-Copilot's already do (see task #1168). Devin's `-p` plus `--permission-mode
-dangerous` would auto-approve every tool. That mode is refused: Devin has no
-sandbox switch, so dispatch and the executor do not spawn
+Copilot's already do (see task #1168). Devin `--print=<prompt>` plus
+`--permission-mode dangerous` would auto-approve every tool. That mode is
+refused: Devin has no sandbox switch, so dispatch and the executor do not spawn
 (`harness_sandbox_unavailable:devin`). Leave `UA_DEVIN_PERMISSION_MODE` unset;
 the default `accept-edits` is the worktree-edit mode.
 

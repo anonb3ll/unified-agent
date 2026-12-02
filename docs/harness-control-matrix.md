@@ -284,7 +284,7 @@ covered by a fake ACP agent in `tests/test_acp_followups.py`.
 - Installed Devin binary resolves to
   `~/.local/share/devin/cli/_versions/3000.11.3/bin/devin`.
   `executor/backends.py:DevinBackend` and `dispatch/routing.py:headless_argv`
-  implement `devin-with-hub --permission-mode <existing mode> -p <prompt>`.
+  implement `devin-with-hub --permission-mode <existing mode> --print=<prompt>`.
   There is no Devin ACP entry and no claimed hosted-Devin API control here.
 - UA sources: `acp_matrix.py`, `acp_backend.py`, `acp_client.py`,
   `node_agent.py`, `node_queue.py`, `node_followups.py`, `node_resume.py`,

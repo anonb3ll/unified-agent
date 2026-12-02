@@ -1,8 +1,7 @@
 name: Docker
 
-# DISPATCH-ONLY since task #2533 (2026-11-12): Depot CI owns this workflow's
-# automatic runs (.depot/workflows/docker.yml) while GitHub-hosted Actions
-# refuses jobs on billing.
+# GitHub Actions owns this workflow's after-merge runs in this repository
+# (task #2784); there is no Depot copy in the public tree.
 #
 # Minute economy ("Lean" policy, task #1787): the image build never runs on a
 # PR. CI's web/client/protocol jobs already build and test UI source on every

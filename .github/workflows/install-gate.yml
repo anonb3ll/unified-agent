@@ -1,5 +1,8 @@
 name: Install Gate
 
+# GitHub Actions owns this workflow's after-merge runs in this repository
+# (task #2784); there is no Depot copy in the public tree.
+#
 # Proves a machine nobody has touched can install unified-agent, pass doctor,
 # serve over HTTP with auth enforced, execute exactly one human-resolved gated
 # action, and render evidence — the release gate for "handable" (task #1195).
@@ -11,10 +14,6 @@ name: Install Gate
 # but same-origin; the integrity property (fetch bytes -> verify hash -> run)
 # is what is gated here.
 
-# DISPATCH-ONLY since task #2533 (2026-11-12): Depot CI owns this workflow's
-# automatic runs (.depot/workflows/install-gate.yml) while GitHub-hosted
-# Actions refuses jobs on billing.
-#
 # Minute economy ("Lean" policy, task #1787): never on a PR. UI source is not a
 # trigger either: CI's protocol, client and web jobs build and test it on every
 # ready PR (task #1628). What this gate uniquely proves is that a cold machine

@@ -315,6 +315,21 @@ The command refuses to run when the link is missing or dangling, or when the
 supervisor does not name the link. `git worktree remove` refuses a worktree
 with changes; it is reported and kept.
 
+Every release worktree a roll creates (from the moment `git worktree add`
+makes it, or right after on a git too old for `add --reason`) or reuses is
+locked with `git worktree lock`. A roll locks the live tree, its rollback
+target, before it stages anything (task #2810). A cleanup sweep that runs
+`git worktree remove --force` with a single `--force` is refused, and
+`git worktree prune` skips it. On 2026-11-25 an unlocked release tree was
+removed under a running node, which then crash-looped on the dangling link
+after the next reboot (#2808). `--retire-stale --yes` unlocks a stale worktree
+just before removing it, and locks it again if git refuses the removal. It
+unlocks only its own lock: a worktree locked with any other reason is an
+operator's hold, reported and kept.
+`--check-only` marks locked worktrees `[locked]`. Lock a release worktree made
+by hand with `git worktree lock <path>`. Never unlock one that `current` or
+`previous` names.
+
 Each host has its own link, so retire per host. Move every host to the same
 commit first, then run `--check-only` on each host, then `--retire-stale --yes`
 on each. A worktree that is stale on one host can be another host's current

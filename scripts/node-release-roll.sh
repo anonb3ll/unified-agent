@@ -550,6 +550,66 @@ release_worktrees() {
   return 0
 }
 
+# A release worktree is locked while it may be live (task #2810): a cleanup
+# sweep running `git worktree remove --force` (one force) is refused, and
+# `git worktree prune` skips it. An unlocked release tree was removed under a
+# running node, which crash-looped on the dangling link after the next reboot
+# (task #2808). A roll locks the outgoing tree before it stages anything and
+# the new tree as it is created. Only --retire-stale unlocks one, and only a
+# lock carrying this reason: a lock with any other reason is an operator's hold.
+LOCK_REASON="ua-node release: retire only with scripts/node-release-roll.sh --retire-stale"
+
+# The lock reason of a registered worktree (possibly empty), read from the main
+# checkout's listing so a worktree whose directory is gone still reports its
+# lock. Fails when the worktree is not locked or not registered. Needs git 2.31+
+# (lock state in `worktree list --porcelain`); every fleet host runs 2.39+.
+worktree_lock_reason() {
+  local want listing line path=""
+  want="$(phys "$1")"
+  listing="$(git -C "$main_root" worktree list --porcelain 2>/dev/null)" || return 1
+  while IFS= read -r line; do
+    case "$line" in
+      "worktree "*) path="${line#worktree }" ;;
+      locked | "locked "*)
+        if [ "$path" = "$1" ] || [ "$(phys "$path")" = "$want" ]; then
+          if [ "$line" = locked ]; then echo ""; else printf '%s\n' "${line#locked }"; fi
+          return 0
+        fi
+        ;;
+    esac
+  done <<<"$listing"
+  return 1
+}
+
+is_locked() { worktree_lock_reason "$1" >/dev/null; }
+
+# True when the worktree is locked with this script's reason.
+locked_by_roll() {
+  local reason
+  reason="$(worktree_lock_reason "$1")" || return 1
+  [ "$reason" = "$LOCK_REASON" ]
+}
+
+# Newer git takes --reason on `worktree add`; older git only on `worktree lock`.
+# Probed inside the repo: outside one, `git worktree add -h` prints no usage.
+add_takes_reason() {
+  local help
+  help="$(git -C "$main_root" worktree add -h 2>&1 || true)"
+  [[ $help == *"--reason"* ]]
+}
+
+# A failed lock warns and never stops a roll: the node matters more.
+lock_release() {
+  local wt="$1"
+  if [ "$dry_run" -eq 1 ]; then
+    echo "[dry-run] git worktree lock --reason '$LOCK_REASON' $wt"
+    return 0
+  fi
+  is_locked "$wt" && return 0
+  git -C "$main_root" worktree lock --reason "$LOCK_REASON" "$wt" ||
+    warn "could not lock $wt; a cleanup sweep could remove it"
+}
+
 # Read once per run, after the lock: what must never be retired.
 cur=""
 prev_t=""
@@ -618,7 +678,11 @@ do_check() {
   wts="$(release_worktrees)"
   while IFS= read -r wt; do
     [ -n "$wt" ] || continue
-    printf '  %-8s %s\n' "$(classify "$wt")" "$wt"
+    if is_locked "$wt"; then
+      printf '  %-8s %s [locked]\n' "$(classify "$wt")" "$wt"
+    else
+      printf '  %-8s %s\n' "$(classify "$wt")" "$wt"
+    fi
   done <<<"$wts"
 }
 
@@ -638,7 +702,18 @@ do_retire() {
     [ "$(classify "$wt")" = stale ] || continue
     found=1
     if [ "$yes" -eq 1 ]; then
-      run git -C "$main_root" worktree remove "$wt" || { warn "kept $wt (git refused)"; failed=1; }
+      if is_locked "$wt"; then
+        if ! locked_by_roll "$wt"; then
+          echo "kept $wt (held: locked with another reason: $(worktree_lock_reason "$wt"))"
+          continue
+        fi
+        run git -C "$main_root" worktree unlock "$wt" || { warn "kept $wt (unlock failed)"; failed=1; continue; }
+      fi
+      if ! run git -C "$main_root" worktree remove "$wt"; then
+        warn "kept $wt (git refused)"
+        lock_release "$wt"
+        failed=1
+      fi
     else
       echo "stale: $wt"
     fi
@@ -682,6 +757,11 @@ do_roll() {
   recover_txn
   prev="$(link_target "$LINK")"
   [ -z "$prev" ] || [ -d "$prev" ] || warn "current target $prev is missing; there is no rollback"
+  # The live tree is the rollback target for the whole roll; a roll made
+  # before #2810 left it unlocked. Lock it before staging anything.
+  if [ -n "$prev" ] && [ -d "$prev" ] && [[ ${prev##*/} == release-* ]]; then
+    lock_release "$prev"
+  fi
 
   wts="$(release_worktrees)"
   while IFS= read -r candidate; do
@@ -695,6 +775,7 @@ do_roll() {
     [ "$(git -C "$wt" rev-parse HEAD)" = "$full" ] || die "$wt is not at $full"
     dirty="$(git -C "$wt" status --porcelain --untracked-files=no)" || die "git status failed in $wt"
     [ -z "$dirty" ] || die "$wt has uncommitted changes to tracked files; refusing to reuse it"
+    lock_release "$wt"
     if [ -n "$prev" ] && [ "$prev" = "$wt" ]; then
       # Complete only once the node is healthy on it.
       if [ "$dry_run" -eq 1 ] || wait_healthy; then
@@ -721,8 +802,15 @@ do_roll() {
     name="release-$(date +%Y%m%d)-$sha8"
     wt="$main_root/.worktrees/$name"
     say "1/7 git worktree add $wt"
-    run git -C "$main_root" worktree add --detach "$wt" "$full"
+    # Locked from creation: no window in which a sweep can remove it.
+    if add_takes_reason; then
+      run git -C "$main_root" worktree add --detach --lock --reason "$LOCK_REASON" "$wt" "$full"
+    else
+      warn "this git cannot lock a worktree as it creates it; locking it right after"
+      run git -C "$main_root" worktree add --detach "$wt" "$full"
+    fi
     [ "$dry_run" -eq 1 ] || wt="$(phys "$wt")"
+    lock_release "$wt"
   fi
 
   say "2/7 uv sync --all-extras"

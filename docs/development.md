@@ -215,17 +215,18 @@ affected tests on the merge queue, and the full suite nightly
   `scripts/ci_changes.py affected`. The nightly schedule (08:00 UTC) and
   `gh workflow run ci.yml --ref batch/<name>` run the full suite;
 - same-repository jobs run on `vars.UA_CI_RUNNER`, or
-  `blacksmith-4vcpu-ubuntu-2404` when that variable is unset. Fork pull
+  GitHub-hosted `ubuntu-latest` when that variable is unset. Fork pull
   requests stay on `ubuntu-latest`. A self-hosted runner
   ([deploy/ci-runner](../deploy/ci-runner/README.md)) takes over by setting
   the variable. Docker and the install gate follow `UA_CI_ISOLATED_RUNNER`
   and stay GitHub-hosted by default.
 
 `.depot/workflows/ci.yml` keeps the same jobs on Depot runners as a
-`workflow_dispatch`-only copy; switching providers back is a trigger swap
-described in that file's header and pinned by
-`tests/test_ci_workflow_parity.py`. Check names are the same on both providers
-(`CI / test (shard=0)` and so on), so the review gate accepts either.
+`workflow_dispatch`-only copy (a backup since task #2873); switching providers
+is a trigger swap described in that file's header and pinned by
+`tests/test_ci_workflow_parity.py`. Depot names its checks `CI / <job>` and
+Actions uses the bare job name; `scripts/ci_changes.py ci_check_name` maps
+both, so the review gate accepts either.
 
 | Job | What it runs |
 |---|---|

@@ -659,6 +659,8 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: read
+      # Only the dispatch status step below writes.
+      statuses: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -671,3 +673,21 @@ jobs:
           CI_EVENT: ${{ github.event_name }}
           CI_DRAFT: ${{ github.event.pull_request.draft }}
         run: python3 scripts/ci_changes.py verify
+      # GitHub never counts a check run from a workflow_dispatch run toward a
+      # pull request's required checks, and a steward batch is verified by
+      # dispatch (docs/ci-batch-verify.md). So a dispatch also posts this
+      # job's verdict as the `CI / full-verification` commit status on the
+      # dispatched commit; the main ruleset requires that status from GitHub
+      # Actions (task #2873). A skipped job posts nothing, so the merge stays
+      # blocked.
+      - name: Post the dispatch verdict as the CI / full-verification status
+        if: always() && github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STATE: ${{ job.status == 'success' && 'success' || 'failure' }}
+        run: |
+          set -euo pipefail
+          gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" \
+            -f state="$STATE" -f context="CI / full-verification" \
+            -f description="workflow_dispatch full verification" \
+            -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" > /dev/null

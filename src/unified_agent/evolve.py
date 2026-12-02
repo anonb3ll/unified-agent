@@ -139,6 +139,24 @@ def _safe_excerpt(text: str) -> str | None:
     return cleaned
 
 
+def _excerpt_line(text: str) -> str:
+    """Flatten an untrusted excerpt so it cannot start a Markdown section.
+
+    A memory body is data. One containing ``## Changes`` used to leak a level-2
+    heading into the proposal note, and the proposal parser then read that
+    heading as a malformed proposal (task #2837). Newlines become spaces and a
+    leading heading marker is removed, so an excerpt is always one bullet line.
+    """
+    flat = " ".join((text or "").split())
+    # CommonMark needs whitespace after the hashes, so ``#2837 fixed`` is a
+    # bullet whose text starts with a task id, not a heading. Requiring the
+    # space keeps the id and still strips a real ``# Changes`` marker.
+    flat = re.sub(r"^(?:#+\s+)+", "", flat)
+    if len(flat) > 600:
+        flat = flat[:597].rstrip() + "…"
+    return flat
+
+
 def _select_notes(conn: sqlite3.Connection, threshold: float) -> list[dict[str, Any]]:
     # Tombstones are dropped by the exact ``_EXCLUDED_TAGS`` check below.
     # A SQL LIKE prefilter is case-insensitive, so it would also drop a live
@@ -270,21 +288,134 @@ def _cluster_group(notes: list[dict[str, Any]]) -> tuple[list[list[dict[str, Any
 
 
 def _shared_keywords(cluster: list[dict[str, Any]]) -> list[str]:
+    """Keywords at least ``DEFAULT_MIN_CLUSTER`` members share, most shared
+    first and ties in lexicographic order.
+
+    The order must not depend on input order: a note's keywords come from a
+    ``set`` whose iteration order changes from run to run, and the list can
+    name the cluster (``_keyword_slug``), so an unstable tie order renamed the
+    same proposal on each CLI run, moved its fingerprint, and let the vault
+    writer overwrite the operator's review edits (PR #1648 review).
+    """
     counts: Counter[str] = Counter()
     for note in cluster:
-        counts.update(note["keywords"])
-    shared = [
-        word
-        for word, count in counts.most_common()
-        if count >= DEFAULT_MIN_CLUSTER and word not in _NAME_STOP
+        counts.update(set(note["keywords"]))
+    ranked = sorted(counts.items(), key=lambda item: (-item[1], item[0]))
+    return [
+        word for word, count in ranked if count >= DEFAULT_MIN_CLUSTER and word not in _NAME_STOP
     ]
-    return shared
 
 
-def _suggested_name(keywords: list[str]) -> str:
-    parts = [_KEBAB_RE.sub("", word.lower()) for word in keywords[:6]]
-    slug = "-".join(p for p in parts if p)[:64].strip("-")
-    return slug or "clustered-practice"
+def _publishable_keywords(keywords: list[str]) -> list[str]:
+    """Keywords that may appear in the proposal text.
+
+    Keywords come from a note's title and content, so the cluster's shared list
+    can carry a credential that reached one note's title — the same text
+    ``_safe_title_slug`` refuses to build a name from. This filters what the
+    proposal *prints* (``trigger_intent`` and ``shared_keywords``); clustering
+    keeps using the per-note lists, so the only effect is that a secret-shaped
+    word stops being republished in the operator's inbox.
+
+    The length-1 surplus in ``max_len`` keeps truncation from being mistaken for
+    redaction, exactly as in ``_safe_title_slug``.
+    """
+    return [w for w in keywords if redact_sensitive_content(w, max_len=len(w) + 1).strip() == w]
+
+
+def _title_slug(title: str) -> str:
+    """A readable slug from one memory title, or ``""`` when it cannot name a skill.
+
+    The cluster's shared keywords are a bag of tokens ("before every live
+    operator's code"), which produces a name a reviewer cannot act on. One real
+    memory title says what the practice is about.
+    """
+    words = [w for w in _KEBAB_RE.sub(" ", (title or "").lower()).split() if w]
+    words = [w for w in words if w not in _NAME_STOP][:6]
+    return "-".join(words)[:64].strip("-")
+
+
+def _suggested_name(cluster: list[dict[str, Any]], keywords: list[str] | None = None) -> str:
+    """Name the cluster from its best titled evidence, never the keyword union.
+
+    When the cluster's titles are publishable but none yields a slug (a title
+    written only in a non-Latin script, task #2840), the name falls back to the
+    cluster's publishable shared ``keywords``, and when those yield no ASCII
+    slug either, to ``cluster-<hash>`` over the member note ids
+    (``_id_name``). A cluster with no publishable title at all keeps no
+    fallback: untitled, secret-bearing or instruction-shaped evidence still
+    cannot name a skill.
+
+    Returns ``""`` when nothing usable remains. The caller drops such a
+    cluster: a practice that cannot be named is not a skill candidate.
+    """
+    titled = [
+        note
+        for note in cluster
+        if (note.get("title") or "").strip().lower() not in {"", "(untitled)", "untitled"}
+    ]
+    titled.sort(key=lambda note: (-note["trust"], -note["access_count"], note["id"]))
+    for note in titled:
+        slug = _safe_title_slug(note)
+        if slug:
+            return slug
+    if not any(_title_is_publishable(note["title"].strip()) for note in titled):
+        return ""
+    return _keyword_slug(keywords or []) or _id_name(cluster)
+
+
+def _id_name(cluster: list[dict[str, Any]]) -> str:
+    """The last-resort name: a fixed prefix and a short hash of the sorted
+    member note ids. It hashes ids only, never a title or content, so it is
+    stable for the same members and cannot encode text from the notes."""
+    ids = "\n".join(sorted(str(note["id"]) for note in cluster))
+    return "cluster-" + hashlib.sha256(ids.encode("utf-8")).hexdigest()[:8]
+
+
+def _keyword_slug(keywords: list[str]) -> str:
+    """A slug from publishable shared keywords, held to the title rules: the
+    joined phrase must survive redaction unchanged and not read as an
+    instruction, so no combination of words can publish what one could not."""
+    phrase = " ".join(keywords)
+    if not phrase or not _title_is_publishable(phrase):
+        return ""
+    slug = _title_slug(phrase)
+    return slug if _title_is_publishable(slug) else ""
+
+
+def _title_is_publishable(raw: str) -> bool:
+    """Whether text may name a skill: redaction leaves it unchanged and it does
+    not read as an instruction (task #2837).
+
+    ``max_len`` is past the text's own length: this asks "was anything
+    redacted?", not "does it fit", so truncation cannot masquerade as
+    redaction.
+    """
+    if not raw:
+        return False
+    if redact_sensitive_content(raw, max_len=len(raw) + 1).strip() != raw:
+        return False
+    return not _looks_like_injection(raw)
+
+
+def _safe_title_slug(note: dict[str, Any]) -> str:
+    """A slug from one note's title, or ``""`` when that title must not name a skill.
+
+    Before this, the name came from keywords shared across the whole cluster, so
+    a secret in one note's title could never reach a heading. Naming from a
+    single title meant one untrusted note could put its own text into the
+    operator's vault: a token, or an instruction aimed at whatever reads the
+    proposal next.
+
+    A title that redaction changes is skipped rather than published in redacted
+    form — a heading reading ``rotate-the-[REDACTED_SECRET]-weekly`` is a
+    redaction notice in the operator's index, and it still tells a reader where
+    the secret lives. A skipped note simply hands the name to the next titled
+    member, and a cluster with no usable title is dropped by the caller.
+    """
+    raw = (note.get("title") or "").strip()
+    if not _title_is_publishable(raw):
+        return ""
+    return _title_slug(raw)
 
 
 def _rank_score(cluster: list[dict[str, Any]], pair_scores: list[dict[str, Any]]) -> float:
@@ -307,13 +438,16 @@ def _cluster_key(isolation: tuple[str, str, str], evidence_ids: list[str]) -> st
 
 def _build_proposal(
     cluster: list[dict[str, Any]], pair_scores: list[dict[str, Any]]
-) -> dict[str, Any]:
+) -> dict[str, Any] | None:
     isolation = _isolation(cluster[0])
     evidence_ids = sorted(n["id"] for n in cluster)
     ids = set(evidence_ids)
     pairs = [p for p in pair_scores if p["left"] in ids and p["right"] in ids]
     pairs.sort(key=lambda p: (-p["score"], p["left"], p["right"]))
-    keywords = _shared_keywords(cluster)
+    keywords = _publishable_keywords(_shared_keywords(cluster))
+    name = _suggested_name(cluster, keywords)
+    if not name:
+        return None
     project, author, source_host = isolation
     evidence = [
         {
@@ -332,7 +466,7 @@ def _build_proposal(
     return {
         "cluster_key": _cluster_key(isolation, evidence_ids),
         "rank_score": _rank_score(cluster, pair_scores),
-        "suggested_name": _suggested_name(keywords),
+        "suggested_name": name,
         "trigger_intent": (
             "Use when handling recurring "
             f"{', '.join(keywords[:8]) or 'related'} work "
@@ -350,9 +484,18 @@ def _build_proposal(
     }
 
 
+# Bumped when the rendered shape of a proposal changes without changing the
+# ranked set. Without it, a fix that only alters how a heading is rendered can
+# leave the fingerprint identical, the vault writer then skips the rewrite, and
+# the note keeps the headings the fix was meant to remove. v2 = redacted name
+# source (#2837).
+_RENDER_FORMAT = 2
+
+
 def _proposals_fingerprint(proposals: list[dict[str, Any]]) -> str:
     payload = [
         {
+            "format": _RENDER_FORMAT,
             "cluster_key": item["cluster_key"],
             "evidence_ids": item["evidence_ids"],
             "rank_score": item["rank_score"],
@@ -421,7 +564,7 @@ def render_proposal_markdown(proposals: list[dict[str, Any]], fingerprint: str) 
             for p in proposal["pair_scores"]
         ]
         excerpts = "\n".join(
-            f"- `{item['id']}`: {item['excerpt']}" for item in proposal["evidence"]
+            f"- `{item['id']}`: {_excerpt_line(item['excerpt'])}" for item in proposal["evidence"]
         )
         blocks += [
             f"## {index}. `{proposal['suggested_name']}` (score {proposal['rank_score']:.4f})",
@@ -630,7 +773,9 @@ def run_evolve_pass(
     for group in grouped.values():
         clusters, pair_scores = _cluster_group(group)
         for cluster in clusters:
-            ranked.append(_build_proposal(cluster, pair_scores))
+            proposal = _build_proposal(cluster, pair_scores)
+            if proposal is not None:
+                ranked.append(proposal)
     ranked.sort(key=lambda item: (-item["rank_score"], item["cluster_key"]))
     truncated = len(ranked) > DEFAULT_MAX_PROPOSALS
     proposals = ranked[:DEFAULT_MAX_PROPOSALS]

@@ -8,6 +8,7 @@ are fakes on PATH, so nothing touches a real service or a real home.
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -403,6 +404,100 @@ def test_retire_stale_never_lists_the_current_target(host):
     assert removed.returncode == 0, _out(removed)
     assert not host.stale.exists()
     assert host.old.exists()
+
+
+def _locked(host: Host, wt: Path) -> bool:
+    """git worktree list --porcelain marks a locked worktree with a `locked` line."""
+    blocks = _git(host.repo, "worktree", "list", "--porcelain").split("\n\n")
+    block = next(b for b in blocks if b.startswith(f"worktree {wt}"))
+    return any(line.startswith("locked") for line in block.splitlines())
+
+
+def test_roll_locks_the_release_worktree_against_cleanup_sweeps(host):
+    """#2810: an unlocked release tree was removed under a live node (#2808)."""
+    res = host.run("--sha", host.new_sha)
+
+    assert res.returncode == 0, _out(res)
+    assert _locked(host, host.new.resolve())
+    # The outgoing tree is the rollback target now; a pre-#2810 roll left it unlocked.
+    assert _locked(host, host.old)
+    swept = subprocess.run(
+        ["git", "-C", str(host.repo), "worktree", "remove", "--force", str(host.new)],
+        capture_output=True,
+        text=True,
+    )
+    assert swept.returncode != 0
+    assert host.new.exists()
+    assert "[locked]" in host.run("--check-only").stdout
+
+
+def test_rerun_on_the_current_release_locks_an_unlocked_tree(host):
+    _git(host.repo, "worktree", "add", "-q", "--detach", str(host.new), host.new_sha)
+    host.link.unlink()
+    host.link.symlink_to(host.new)
+
+    res = host.run("--sha", host.new_sha)
+
+    assert res.returncode == 0, _out(res)
+    assert "already on" in res.stdout
+    assert _locked(host, host.new.resolve())
+
+
+_LOCK_REASON = re.search(r'^LOCK_REASON="([^"]+)"', SCRIPT.read_text(), re.M).group(1)
+
+
+def test_new_tree_is_locked_at_creation_when_run_outside_a_checkout(host):
+    """The --reason probe must not depend on the caller's cwd (it ran from / here)."""
+    res = subprocess.run(
+        host.argv("--sha", host.new_sha),
+        capture_output=True,
+        text=True,
+        env=host.env(),
+        timeout=60,
+        cwd="/",
+    )
+
+    assert res.returncode == 0, _out(res)
+    assert "cannot lock a worktree as it creates it" not in _out(res)
+    assert _locked(host, host.new.resolve())
+
+
+def test_live_tree_is_locked_before_the_roll_stages_anything(host):
+    """A failed sync stops the roll before the swap; the live tree is already locked."""
+    res = host.run("--sha", host.new_sha, FAKE_UV="fail")
+
+    assert res.returncode != 0
+    assert host.target() == host.old
+    assert _locked(host, host.old)
+
+
+def test_lock_of_a_worktree_whose_directory_is_gone_is_still_seen(host):
+    _git(host.repo, "worktree", "lock", "--reason", "operator hold", str(host.stale))
+    shutil.rmtree(host.stale)
+
+    checked = host.run("--check-only")
+    retired = host.run("--retire-stale", "--yes")
+
+    assert f"{host.stale} [locked]" in checked.stdout
+    assert retired.returncode == 0, _out(retired)
+    assert "operator hold" in retired.stdout
+    assert _locked(host, host.stale)
+
+
+@pytest.mark.parametrize(("reason", "removed"), [(_LOCK_REASON, True), ("operator hold", False)])
+def test_retire_stale_unlocks_only_its_own_lock(host, reason, removed):
+    _git(host.repo, "worktree", "lock", "--reason", reason, str(host.stale))
+    _git(host.repo, "worktree", "lock", "--reason", _LOCK_REASON, str(host.old))
+
+    res = host.run("--retire-stale", "--yes")
+
+    assert res.returncode == 0, _out(res)
+    assert host.stale.exists() is not removed
+    assert host.old.exists()
+    assert _locked(host, host.old)
+    if not removed:
+        assert "operator hold" in res.stdout
+        assert _locked(host, host.stale)
 
 
 def test_retire_stale_refuses_while_the_unit_is_pinned(host):

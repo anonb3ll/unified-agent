@@ -42,9 +42,11 @@ event log through all three HTTP reads: `/api/ledger/rows`,
 `/api/events/stream` and `/api/events` (task #1811). `/api/events` runs the
 registered `event_log_query` under a grant that covers that one read-only tool
 call for that one identity, so agents stay refused and no other tool is
-exempted. A refused `/api/events` read answers 403 (429 when throttled, 202
-when parked for approval), not an error inside a 200. MCP calls over `/mcp`
-have no recovery exemption.
+exempted. Recovery does not skip the approval gate: listing `event_log_query`
+in `UA_APPROVAL_TOOLS` still parks those HTTP reads (202) until a human
+approves, including for the operator. A refused `/api/events` read answers 403
+(429 when throttled, 202 when parked for approval), not an error inside a 200.
+MCP calls over `/mcp` have no recovery exemption.
 
 With production blocked, development/validation permit only server-classified
 local operations. External and unclassified operations remain blocked even when
