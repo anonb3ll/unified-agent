@@ -1,11 +1,9 @@
 name: CI
 
-# GitHub-hosted Actions is the automatic provider in this repository (public
-# tree, switched 2026-11-25 for the public build home, task #2784). The private
-# repo's copy of this file is dispatch-only because Depot owns its automatic
-# runs there; `.depot/` is not part of this tree, so no parity switch exists
-# here. Public-repository Actions minutes are not billed, so the trigger swap
-# does not reintroduce the cost problem that made the private copy dispatch-only.
+# GitHub-hosted Actions is the automatic provider in this repository (task
+# #2784). This repository is a release mirror: pull requests that refresh it
+# from the source tree land behind `gates` and `commit-identity`. `.depot/` is
+# not part of this tree, so no provider parity switch exists here.
 #
 # Batch-only CI (docs/ci-batch-verify.md):
 #   - a pull request runs the cheap gates only (lint, smoke, security,
