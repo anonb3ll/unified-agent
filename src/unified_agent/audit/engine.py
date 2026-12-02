@@ -139,6 +139,53 @@ def _is_codex_home_cache(dirpath: str, name: str, cache: str | None) -> bool:
         return False
 
 
+def claude_home() -> Path:
+    """``UA_NODE_CLAUDE_HOME``, else ``$CLAUDE_CONFIG_DIR``, else ``~/.claude``."""
+    raw = (
+        os.environ.get("UA_NODE_CLAUDE_HOME") or os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude"
+    )
+    return Path(raw).expanduser()
+
+
+def _plugin_trash_cache() -> str | None:
+    """The real path of the Claude plugin store's trash dir, or None when that
+    home is missing or any part of the path lies inside a git work tree (its
+    files may be source)."""
+    try:
+        home = Path(os.path.realpath(claude_home()))
+    except (OSError, ValueError, RuntimeError):
+        return None
+    if not home.is_dir():
+        return None
+    plugins = home / "plugins"
+    trash = plugins / ".trash"
+    # The home, the plugin store and the trash itself: a repository rooted at
+    # the plugin store made its staged trash tracked source, which the walk must
+    # still read (PR #1643 review, M1-A).
+    if any(_is_git_marker(d / ".git") for d in (home, *home.parents, plugins, trash)):
+        return None
+    return str(trash)
+
+
+def _is_plugin_trash(dirpath: str, name: str, trash: str | None) -> bool:
+    """A plugin store's trash under the configured agent home only.
+
+    Claude Code's plugin sync keeps the previous version in
+    ``<home>/plugins/.trash/<stamp>-…/``, byte-identical to the live tree; a
+    finding there is a duplicate nobody can act on, and one accepted redaction
+    fixture refiled twice per sync because of it (task #2809, #2805). Bound to
+    the agent home, as the Codex cache above is (#2316), so a repository's own
+    ``plugins/.trash`` stays source and the pre-commit staged-blob scan still
+    reads it (PR #1643 review, M1). The live plugin tree stays in scope.
+    """
+    if trash is None or name != ".trash":
+        return False
+    try:
+        return os.path.realpath(os.path.join(dirpath, name)) == trash
+    except (OSError, ValueError):
+        return False
+
+
 MAX_FILES = 5000
 MAX_FINDINGS = 500
 
@@ -156,6 +203,7 @@ def _iter_files(
     truncated = False
     excludes = excludes or []
     codex_cache = _codex_home_cache()
+    plugin_trash = _plugin_trash_cache()
     for dirpath, dirnames, filenames in os.walk(root):
         parent = os.path.basename(dirpath)
         rel_dir = os.path.relpath(dirpath, root)
@@ -170,6 +218,8 @@ def _iter_files(
             if d in SKIP_DIRS or (parent, d) in SKIP_NESTED_DIRS:
                 continue
             if _is_codex_home_cache(dirpath, d, codex_cache):
+                continue
+            if _is_plugin_trash(dirpath, d, plugin_trash):
                 continue
             # Prune whole subtrees that .ua-audit-ignore / --exclude already
             # covers, BEFORE the MAX_FILES cap is reached. Without this a root
@@ -2154,7 +2204,13 @@ def _git_env(tree: Path | None, own_tree: Path | None, own_env: dict) -> dict:
 
 
 def _walk_skips(base: Path, relpath: str) -> bool:
-    """Whether `_iter_files` would never reach `relpath` (a skipped directory)."""
+    """Whether `_iter_files` would never reach `relpath` (a skipped directory).
+
+    The plugin-store trash is deliberately absent: staged-blob inspection reads
+    tracked source and never skips it, so a repository's own `plugins/.trash`
+    (or a staged path that resolves into the agent home's) is always scanned
+    (PR #1643 review, M1).
+    """
     chain = [base.name, *relpath.split("/")[:-1]]
     return any(
         d in SKIP_DIRS or (parent, d) in SKIP_NESTED_DIRS

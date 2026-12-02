@@ -1126,6 +1126,46 @@ checkout, find the blocker with
 `find <root> \( -type p -o -type s -o -type c -o -type b \)` and move it
 aside, then upgrade.
 
+## Security audit stalls on a long hyphenated line
+
+**Symptom:** `unified-agent-audit` or the pre-commit gate sits at 100% CPU
+for seconds on a file with a long `a-a-a-...` run, then eventually finishes.
+
+**Cause:** before task #2814 the URL scan behind `INJECTION-BASE64` rescanned
+a hyphenated run from every word boundary (quadratic; 8.6 s for 20,000
+repeats).
+
+**Fix:** pull a hub that includes #2814. The scheme is bounded to 32
+characters and the match is possessive, so the scan is linear. Schemes of
+up to 32 characters match as before; a longer run is not a URL except for a
+tail that still looks like one. The change fails toward flagging rather than
+suppressing. See
+[security.md](security.md#untrusted-content-boundaries).
+
+## Skill-cluster proposal vanished, or the Inbox note was rewritten
+
+**Symptom:** a cluster you expected is missing from
+`00 - Inbox/Skill-Cluster-Proposals.md`, or the file was rewritten and your
+review edits are gone. Or a cluster whose titles are in a non-Latin script
+never appears.
+
+**Cause:** a cluster needs a publishable title (survives redaction, does not
+read as an instruction). Before task #2840 a publishable non-Latin title
+slugged to an empty name and the cluster was dropped. A format-only heading
+fix also used to leave the fingerprint unchanged, so the vault writer skipped
+the rewrite and old `##` headings from memory excerpts stayed in the note
+(task #2837). Unstable keyword order could also rename a proposal on each
+run and overwrite edits.
+
+**Fix:** pull a hub that includes #2837 and #2840. Non-Latin titles fall back
+to publishable shared keywords, then to a stable `cluster-<hash>` of member
+ids. Secret-shaped keywords never reach the proposal. Excerpts are one
+bullet line. The first pass after a render-format bump rewrites an unlocked
+note once. Put `locked: true` in the proposal frontmatter before you edit
+it, so later passes file a sibling instead. Preview with
+`unified-agent-evolve --dry-run`. See
+[memory-tasks-vault.md](memory-tasks-vault.md#skill-cluster-proposals-validate-and-hold).
+
 ## New tasks and memory notes are stamped with the hub hostname
 
 **Symptom:** a desktop or laptop agent writes a task or memory note through
@@ -1197,6 +1237,76 @@ with `verify` locally. If CI must require the file, set the
 `UA_TEST_ATTESTATION_REQUIRED` repo variable. See
 [development.md](development.md#local-pytest-attestation).
 
+## Dispatch stack returns 503 instead of launching
+
+**Symptom:** Dispatch Studio's "Launch next" fails with HTTP 503,
+`code: dispatch_stack_read_unavailable`, and `source` `task_list` or
+`dependency_list`. Nothing starts. The preview JSON has empty `items` and
+`next_task_id: null`.
+
+**Cause:** The stack preview fails closed (task #1880). Launch needs a complete
+`task_list` page-through (`truncated: false`) and a complete
+`dependency_list` (`limit=2000`, `truncated` false) for every selected task.
+A truncated page, a tool error, a policy deny on those reads, or an unexpected
+exception all produce this payload. `POST /api/action/dispatch-stack` maps it
+to 503 and does not call `start_ui_dispatch`. A 409 is different: the preview
+succeeded and there is simply no eligible increment.
+
+**Fix:** Check the named `source`. Retry the GET preview. If the queue is huge
+or a dependency page is truncated, shrink the selected `task_ids` or fix the
+read that failed. Do not treat 503 as "the UI is broken" or click Launch
+again hoping a partial graph is good enough.
+
+## Decision ledger write failed
+
+**Symptom:** `task_add`, an inbox mark-read, or another mutating tool raises
+`LedgerWriteError` saying the decision event could not be written, or
+`system_doctor` / Control Center Doctor shows `gateway_decision_ledger`
+DEGRADED.
+
+**Cause:** Every registered mutating call records an `agent.gateway.decision`
+row. When that write fails, the wrapper raises instead of returning
+(`gateway.record_call_result`). Task creation and inbox read-receipts prepare
+the event in the same SQLite transaction as the mutation (task #2711); a
+prepare failure rolls that transaction back. The doctor row is this process's
+recent observation: DEGRADED for five minutes after a failure (SQLite error
+name or exception type only), LIVE after a successful write, UNKNOWN until
+one commits.
+
+**Fix:** Do not retry automatically. Run `unified-agent doctor` or
+`system_doctor`, inspect the hub database, and verify whether the business
+row actually landed. A rolled-back task or inbox receipt did not take
+effect; a post-body `LedgerWriteError` may have taken effect without an audit
+row. See [security.md](security.md#tool-call-evidence-task-1907).
+
+## Cursor dispatch refuses a one-word prompt
+
+**Symptom:** A Cursor executor or dispatch launch raises
+`single-word prompt '…' could run a cursor-agent subcommand; refusing it`.
+
+**Cause:** After `--`, commander still dispatches a lone operand that names a
+`cursor-agent` subcommand (`logout`, `update`, …). `headless_argv` therefore
+refuses every single-word prompt (task #1874). A real task prompt is never one
+bare word.
+
+**Fix:** Put a real sentence in the task/delegation prompt. Do not work around
+it by dropping `--`. Codex separately refuses prompt `-` (stdin). Copilot and
+Devin bind with `--prompt=` / `--print=`; a copied `-p "<prompt>"` is not
+what the executor launches. See [automation.md](automation.md#active-executor-backends-native-headless-persona).
+
+## `settings.toml` typo is skipped, not applied
+
+**Symptom:** A renamed or mistyped key in `settings.toml` has no effect, or
+`unified-agent init` refuses with `unknown setting … (did you mean …?)`.
+
+**Cause:** Unknown sections and keys are not applied (task #1805). Startup
+warns and skips them; `settings check` exits 1; `init` refuses the save.
+A `schema_version` other than `1` ignores the whole file at startup and
+fails `settings check` with exit 2.
+
+**Fix:** Run `unified-agent settings check` and `unified-agent settings keys`.
+Fix the name it suggests, then restart the hub. See [settings.md](settings.md).
+
 ## `ua-node` restart loop with `203/EXEC` after worktree cleanup
 
 **Symptom:** `systemctl --user status ua-node` shows `status=203/EXEC` and the
@@ -1214,6 +1324,17 @@ effective `ExecStart` (or the LaunchAgent's program) and whether it names
 [deploy/node-release-roll.md](deploy/node-release-roll.md), then roll with
 `scripts/node-release-roll.sh --sha <sha>`. Supervisors name only that link,
 and cleanup never removes the link's target.
+
+After task #2810 every release worktree the roll script creates or reuses is
+locked with `git worktree lock`. A sweep of `git worktree remove --force`
+(one `--force`) or `git worktree prune` cannot delete a locked tree.
+`--check-only` marks locked worktrees `[locked]`. If git refuses the lock,
+the roll warns ("could not lock ...") and carries on, because the node
+matters more, so after a roll that warned, confirm `[locked]` with
+`--check-only`. Never `git worktree unlock` a tree that
+`current` or `previous` names: that is what made the 2026-11-25 outage
+(#2808) possible. `--retire-stale --yes` unlocks a stale release just
+before removing it, and only its own lock.
 
 ## Related
 

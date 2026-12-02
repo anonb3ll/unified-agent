@@ -116,10 +116,18 @@ caller's say-so.
 
 > [!WARNING]
 > Listing a read tool parks every read of it, including the Control Center pages
-> that call it. Listing `event_log_query` parks `/api/events`,
-> `/api/ledger/rows` and `/api/events/stream` (HTTP 202) as well as MCP calls.
-> The approval tools themselves (`approval_pending`, `approval_resolve`) are
-> never parked by the wrapper.
+> that call it. Listing `event_log_query` parks MCP `/mcp` calls and the HTTP
+> event reads (`/api/events`, `/api/ledger/rows`, `/api/events/stream`) until a
+> human approves (HTTP 202). That is the approval gate, not the agent-access
+> kill-switch. With `UA_AGENT_ACCESS_ENABLED=0`, the configured operator on a
+> human auth channel (`bearer`, `oauth`, `cookie`, `workos`) can still run those
+> three HTTP reads under a grant scoped to that one `event_log_query` call
+> (task #1811). Agents stay refused. MCP `/mcp` has no recovery exemption. A
+> refused HTTP event read answers 403, 429 when throttled, or 202 when parked
+> — never an error inside a 200. Allowed `event_log_query` reads write no
+> `agent.gateway.decision` row into the log they page. The approval tools
+> themselves (`approval_pending`, `approval_resolve`) are never parked by the
+> wrapper. See [Administrative agent access](agent-access.md).
 
 **How a gated call behaves.**
 
@@ -231,7 +239,9 @@ issue it. These approvals do not record a device yet.
 ## Work proposals
 
 `org_proposal` covers organisation changes. The Inbox's proposals
-(`/ui/inbox?kind=proposal`) cover learnings and skill clusters. Neither lets an agent propose a *batch of
+(`/ui/inbox?kind=proposal`) cover learnings and skill clusters
+([how they are named and filed](memory-tasks-vault.md#skill-cluster-proposals-validate-and-hold)).
+Neither lets an agent propose a *batch of
 work*. [`work_proposals.py`](../src/unified_agent/work_proposals.py) does
 (task #2393).
 

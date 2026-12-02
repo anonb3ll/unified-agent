@@ -1,17 +1,30 @@
 # CI batch verification
 
-**Depot CI is the automatic provider since 2026-11-12 (task #2533).**
-GitHub-hosted Actions refused jobs over account billing that day, so the
-automatic triggers moved to `.depot/workflows/`, and the `.github/workflows/`
-copies are dispatch-only. See [Depot CI](#depot-ci-the-automatic-provider) for
-how to dispatch, debug and size runs there. To switch back, swap the triggers
-between the two copies and set `AUTOMATIC_PROVIDER` in
-`tests/test_ci_workflow_parity.py`.
+**GitHub Actions is the automatic provider again since 2026-12-01 (task
+#2873; the operator: Actions is the CI).** From 2026-11-12 (task #2533) to
+2026-12-01 the automatic triggers lived in `.depot/workflows/`, because
+GitHub-hosted Actions refused jobs over account billing. They are back in
+`.github/workflows/`, and the Depot copies are dispatch-only, a backup for an
+Actions outage: see [Depot CI](#depot-ci-dispatch-only-backup). To switch
+providers, swap the triggers between the two copies, set
+`AUTOMATIC_PROVIDER` in `tests/test_ci_workflow_parity.py`, and rename the
+`check-success` conditions in `.mergify.yml` to the new provider's check names
+(the parity test pins them).
+
+Check names differ by provider. Actions posts the bare job name
+(`gates`, `full-verification`; the jobs that run only as cheap pull request
+checks carry a `PR / ` prefix, such as `PR / commit-identity`); Depot posted
+`CI / full-verification`. `scripts/ci_changes.py ci_check_name` maps both to
+`CI / <job>` for the review gate. GitHub never counts a check run from a
+`workflow_dispatch` run toward a pull request's required checks, so a dispatch's
+`full-verification` job also posts its verdict as the `CI / full-verification`
+commit status on the dispatched commit. The `main` ruleset requires that status
+from GitHub Actions (integration 15368) together with `Approval Ledger`.
 
 CI minutes cost money on either provider. Pull requests run the cheap gates
 only. The merge queue runs the affected tests for a batch, and a nightly
 schedule runs the full suite. A dispatch still runs everything.
-`.depot/workflows/ci.yml` holds the rules, and
+`.github/workflows/ci.yml` holds the rules, and
 `tests/test_ci_workflow_parity.py` pins both copies together.
 
 ## When CI runs
@@ -22,7 +35,7 @@ schedule runs the full suite. A dispatch still runs everything.
 | Pull request that only changes markdown outside `src/`, `tests/` and `packages/` | No run. Its doc-reading tests run in the batch or the nightly. |
 | `merge_group`, or a Mergify pull request whose head ref starts with `mergify/merge-queue/` | Gates, then the affected pytest files from `scripts/ci_changes.py affected`, plus the JS and desktop jobs that classifier enables. `ALL` means the diff could not be narrowed, so that run uses the full shards. A batch that changes, renames or deletes Python under `src/` or `scripts/`, or whose selection reports a caveat, is always `ALL`: the import graph misses lazy hops and unreadable dynamic imports, so a subset cannot certify it. |
 | Schedule, 08:00 UTC | The full suite. |
-| `depot ci dispatch --repo anonb3ll/unified-agent --workflow ci.yml --ref <branch>` | Everything, same as the nightly. |
+| `gh workflow run ci.yml --ref <branch>` | Everything, same as the nightly. |
 | Push to `main` | Nothing. Push is not a trigger. |
 
 **Test budget on a pull request (task #2430).** The `gates` job counts net new
@@ -34,12 +47,16 @@ refuses a checkout that is not that two-parent merge. Batch and SHA dispatches
 skip the count. See [development.md](development.md#test-budget-task-2233).
 
 Docker and the install gate still run after a merge that changes their inputs,
-and by hand (`depot ci dispatch --repo anonb3ll/unified-agent --workflow docker.yml --ref <ref>`).
+and by hand (`gh workflow run docker.yml --ref <ref>`).
 
 Mergify queues a pull request that carries the `queue` label, is not a draft,
 and is not labelled `held`. The queue batches up to five pull requests, waits
-at most five minutes to fill a batch, and merges only after `CI / gates` and
-`CI / full-verification` succeed on the batch.
+at most five minutes to fill a batch, and merges only after `gates` and
+`full-verification` succeed on the batch (the Actions check names; under
+Depot they were `CI / gates` and `CI / full-verification`). Mergify is not
+the steward's landing path: `steward-local-merge.sh` is, and the `main` ruleset
+also requires the `CI / full-verification` commit status that only a dispatch
+posts.
 
 A dispatched batch run also applies the held-despite-green rule (task #1260). The
 `gates` job finds every open PR labelled `held` whose head the batch contains,
@@ -79,10 +96,13 @@ entry exists and that every file in `affected_tests.ALWAYS_RUN` is listed.
    `git switch -c batch/<name> origin/main`, then
    `git merge --no-ff <pr-head-sha>` for each PR. Push the branch.
 2. Dispatch CI on it:
-   `depot ci dispatch --repo anonb3ll/unified-agent --workflow ci.yml --ref batch/<name>`.
-   It prints the run id. Re-dispatching the same branch cancels the older run.
-3. Wait for the run to go green at the batch head: `depot ci status <run-id>`,
-   or the `CI / full-verification` check on the batch head commit
+   `gh workflow run ci.yml --ref batch/<name>`, then
+   `gh run list --workflow ci.yml --branch batch/<name> --limit 1` for the run
+   id. Re-dispatching the same branch cancels the older run.
+3. Wait for the run to go green at the batch head: `gh run watch <run-id>`,
+   then confirm the `CI / full-verification` commit status it posted
+   (`gh api repos/<owner>/<repo>/commits/<sha>/statuses`) and the
+   `full-verification` check on the batch head commit
    (`gh api repos/<owner>/<repo>/commits/<sha>/check-runs`).
    `full-verification` is the single result to read.
 4. Merge the members in batch order, each pinned with `--match-head-commit`.
@@ -173,9 +193,13 @@ PR's own head, and a batch run reports on the batch branch's head. So an
 - someone dispatches the full workflow on the pull request's head. The next
   review scan sees green exact-head shards and validates it.
 
-## Depot CI (the automatic provider)
+## Depot CI (dispatch-only backup)
 
-Depot CI runs the GitHub Actions workflow syntax from `.depot/workflows/` in
+Since task #2873 Depot runs only when dispatched by hand, as a backup for an
+Actions outage. Its pull-request path was broken when it was the automatic
+provider (a depth-1 checkout failed the commit-identity range, and a checkout
+without an `origin` remote failed the test budget), so fix those steps before
+making it automatic again. Depot CI runs the GitHub Actions workflow syntax from `.depot/workflows/` in
 Depot sandboxes and posts the same `CI / <job>` check runs on the commit
 (GitHub app `depot-code-access`), so the review gate, Mergify and
 `UA_REVIEW_CI_REQUIRED_CHECKS` read it unchanged. Install the CLI and log in
@@ -375,13 +399,13 @@ the cause; until then the Cloud Build route above runs the same jobs):
 ## Moving CI to a self-hosted runner
 
 Set `UA_CI_RUNNER` to the self-hosted runner's label. That replaces the
-Blacksmith fallback. `docker.yml` and `install-gate.yml` follow
+`ubuntu-latest` fallback. `docker.yml` and `install-gate.yml` follow
 `UA_CI_ISOLATED_RUNNER` instead and stay GitHub-hosted unless it names a
 dedicated machine: they need root-equivalent Docker access or a cold machine.
 
 ```bash
 gh variable set UA_CI_RUNNER --body ua-ci     # the label deploy/ci-runner registers
-gh variable delete UA_CI_RUNNER               # back to blacksmith-4vcpu-ubuntu-2404
+gh variable delete UA_CI_RUNNER               # back to GitHub-hosted ubuntu-latest
 ```
 
 `deploy/ci-runner/README.md` sets up the runner on a GCP spot VM. Read its

@@ -832,10 +832,24 @@ The response topologically orders the selected tasks, exposes each
 prerequisite, and returns one `next_task_id`. A task is eligible only when its
 selected and external prerequisites are `done` or `cancelled`, its project
 and lane guards match, and the existing coordinator says its pending
-delegation is approved and ready. `POST /api/action/dispatch-stack` launches
-only that next task; the coordinator rechecks the guards and approval
-atomically before starting the process. A stack with no eligible increment
-returns `409` and does not launch anything.
+delegation is approved and ready. Preview reads fail closed (task #1880):
+`task_list` must page to the end (`truncated: false`, 500 rows per page) and
+each selected task's `dependency_list` must be complete (`limit=2000`,
+`truncated` must be false). Anything else — an error, a truncated page, or an
+unexpected exception — returns
+`code: dispatch_stack_read_unavailable` with `source` `task_list` or
+`dependency_list`, empty `items`, and `next_task_id: null`. `GET` puts that
+payload in the JSON so the studio can show the failure. `POST /api/action/dispatch-stack`
+maps it to HTTP 503 and launches nothing. The POST preview runs only inside
+`profiles.http_dispatch_preview_authority()`, which grants those two reads for
+that admitted handler and nothing else.
+
+`POST /api/action/dispatch-stack` launches only the next eligible task; the
+coordinator rechecks the guards and approval atomically before starting the
+process. A complete preview with no eligible increment returns `409` and does
+not launch anything. A Control Center request has no MCP session id; expected
+browser reads use the identity default ceiling (or the route's declared
+authority) and do not emit a missing-session diagnostic.
 
 **Follow-up checklist (task #755).** When a durable dispatch run reaches
 `finished`, the scheduler appends one idempotent `[follow-up: pending ...]`
@@ -1562,7 +1576,7 @@ mounted only when `UA_MCP_OAUTH=1`.
 | GET | `/api/memory` | Memory browse and search (task #801) |
 | GET | `/api/agent-graph` | Topology nodes and edges |
 | GET | `/api/execution-graph` | Run, validation and PR evidence; `?task=` for one task's lineage |
-| GET | `/api/dispatch-stack` | Topological preview of a selected dispatch stack (task #754) |
+| GET | `/api/dispatch-stack` | Topological preview of a selected dispatch stack (task #754). Incomplete `task_list` / `dependency_list` reads return `code: dispatch_stack_read_unavailable` rather than a partial graph (task #1880) |
 | GET | `/api/cycles` | Autonomous cycle list |
 | GET | `/api/cycles/{cycle_id}` | Single cycle |
 | GET | `/api/health` | Doctor-shaped health payload |
@@ -1590,7 +1604,7 @@ mounted only when `UA_MCP_OAUTH=1`.
 | POST | `/api/action/task` | Claim / complete / update |
 | POST | `/api/action/workflow` | Run a curated workflow |
 | POST | `/api/action/dispatch` | Bounded agent dispatch |
-| POST | `/api/action/dispatch-stack` | Launch the next eligible stack increment |
+| POST | `/api/action/dispatch-stack` | Launch the next eligible stack increment. Incomplete preview reads are `503` (`dispatch_stack_read_unavailable`); no eligible task is `409` (task #1880) |
 | POST | `/api/action/dependency` | Task dependency edge |
 | POST | `/api/action/handoff` | Agent handoff |
 | POST | `/api/action/crew-intervene` | Typed intervention into a live session (task #1025). Identity is the cookie session, not a client `from_agent`. `202` on accept. |

@@ -1,11 +1,9 @@
 name: CI
 
-# GitHub-hosted Actions is the automatic provider in this repository (public
-# tree, switched 2026-11-25 for the public build home, task #2784). The private
-# repo's copy of this file is dispatch-only because Depot owns its automatic
-# runs there; `.depot/` is not part of this tree, so no parity switch exists
-# here. Public-repository Actions minutes are not billed, so the trigger swap
-# does not reintroduce the cost problem that made the private copy dispatch-only.
+# GitHub-hosted Actions is the automatic provider in this repository (task
+# #2784). This repository is a release mirror: pull requests that refresh it
+# from the source tree land behind `gates` and `commit-identity`. `.depot/` is
+# not part of this tree, so no provider parity switch exists here.
 #
 # Batch-only CI (docs/ci-batch-verify.md):
 #   - a pull request runs the cheap gates only (lint, smoke, security,
@@ -659,6 +657,8 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: read
+      # Only the dispatch status step below writes.
+      statuses: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -671,3 +671,21 @@ jobs:
           CI_EVENT: ${{ github.event_name }}
           CI_DRAFT: ${{ github.event.pull_request.draft }}
         run: python3 scripts/ci_changes.py verify
+      # GitHub never counts a check run from a workflow_dispatch run toward a
+      # pull request's required checks, and a steward batch is verified by
+      # dispatch (docs/ci-batch-verify.md). So a dispatch also posts this
+      # job's verdict as the `CI / full-verification` commit status on the
+      # dispatched commit; the main ruleset requires that status from GitHub
+      # Actions (task #2873). A skipped job posts nothing, so the merge stays
+      # blocked.
+      - name: Post the dispatch verdict as the CI / full-verification status
+        if: always() && github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STATE: ${{ job.status == 'success' && 'success' || 'failure' }}
+        run: |
+          set -euo pipefail
+          gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" \
+            -f state="$STATE" -f context="CI / full-verification" \
+            -f description="workflow_dispatch full verification" \
+            -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" > /dev/null

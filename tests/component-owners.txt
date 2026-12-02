@@ -65,6 +65,7 @@ tests/test_audit_fixes.py retrieval
 tests/test_audit_jwk_stand_in_2213.py audit
 tests/test_audit_ledger_chain.py audit
 tests/test_audit_nonregular.py unresolved
+tests/test_audit_redaction_fixtures.py audit
 tests/test_audit_staged_blob.py unresolved
 tests/test_audit_surfaces.py audit
 tests/test_audit_transcripts.py audit

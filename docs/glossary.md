@@ -530,6 +530,15 @@ record, not the signature. The event proves which credential produced the
 claim, not that a human stood behind it. See
 [Evidence report](evidence-report.md).
 
+### Skill-cluster proposal
+
+A ranked skill-outline candidate clustered from high-trust
+`fact`/`decision` memories. Filed to the vault Inbox for a human to review;
+the pass never writes `SKILL.md` or auto-approves. Names come from one
+member's title, then publishable keywords, then a stable `cluster-<hash>`.
+See
+[Skill-cluster proposals](memory-tasks-vault.md#skill-cluster-proposals-validate-and-hold).
+
 ### Standing grant
 
 An exemption on a mission that lets one [action
