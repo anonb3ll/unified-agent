@@ -156,12 +156,16 @@ scripts/node-release-roll.sh --sha <sha>
 script resolves the main checkout from `--repo` (default: the checkout that
 holds the script), so it works when run from inside a release worktree. Steps:
 
-1. `git worktree add --detach .worktrees/release-<YYYYMMDD>-<sha8> <sha>` in the
-   main checkout. If a release worktree for that commit already exists, it is
-   reused, unless tracked files in it have uncommitted changes; then the roll
-   is refused. If that worktree is already the link's target, the roll is
-   complete only once the node passes the health check below. Otherwise the
-   script restarts the node once and fails if it is still unhealthy.
+1. Add a detached release worktree at `.worktrees/release-<YYYYMMDD>-<sha8>`
+   from `<sha>` in the main checkout. On a git that accepts
+   `worktree add --lock --reason`, the tree is locked as it is created;
+   otherwise the script adds it and locks it immediately, so a cleanup sweep
+   has no unlocked window (task #2810). If a release worktree for that commit
+   already exists, it is reused and locked if it was not, unless tracked
+   files in it have uncommitted changes; then the roll is refused. If that
+   worktree is already the link's target, the roll is complete only once the
+   node passes the health check below. Otherwise the script restarts the
+   node once and fails if it is still unhealthy.
 2. `uv sync --all-extras` in the new worktree.
 3. Gate, with no side effects. `.venv/bin/python -I` must import
    `unified_agent` from inside the new directory, and

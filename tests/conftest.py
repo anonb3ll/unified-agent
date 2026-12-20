@@ -704,12 +704,21 @@ def _drop_coalesced_gateway_reads():
     Dropped before and after every test so one test's counts are never written
     into the next test's database, or at interpreter exit into whatever
     ``db_path`` is current then.
+
+    The decision-write health globals are reset too: a test that fails a
+    decision write left ``gateway_decision_ledger`` DEGRADED for five minutes,
+    so a later doctor test on the same worker read 1 instead of 0.
     """
     from unified_agent import gateway
 
-    gateway.reset_coalesced()
+    def reset():
+        gateway.reset_coalesced()
+        gateway._last_decision_failure = None
+        gateway._decision_write_seen = False
+
+    reset()
     yield
-    gateway.reset_coalesced()
+    reset()
 
 
 @pytest.fixture(autouse=True)

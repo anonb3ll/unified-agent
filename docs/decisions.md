@@ -23,7 +23,7 @@ decision gets made and the work still does not move.
 
 ### Conceptual decisions go to memory
 
-[COLLABORATION.md](COLLABORATION.md) Rule 3 is the standing rule: decisions go
+COLLABORATION.md Rule 3 is the standing rule: decisions go
 to memory, not just chat. Tag `decision` plus `project:<name>`, and pass `author="Operator"` so
 the note carries an owner — the database is shared, and `memory_save` refuses a
 full-replace of another author's note without `overwrite=True`. Agents are

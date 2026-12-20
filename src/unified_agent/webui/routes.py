@@ -2586,10 +2586,12 @@ async def agent_detail(request: Request) -> Response:
                     status=429,
                 )
             deadline = started + timeout
-            while not satisfied and time.monotonic() < deadline:
+            while not satisfied and not http_shutting_down() and time.monotonic() < deadline:
                 await anyio.sleep(min(AGENT_WAIT_POLL_S, max(0.0, deadline - time.monotonic())))
                 if await request.is_disconnected():
                     return Response(status_code=204)
+                if http_shutting_down():
+                    break
                 row = await anyio.to_thread.run_sync(registry.get_agent, label)
                 satisfied = agent_enrollment.seen_since(row, since)
         # One full read at the end, so the answer is the detail as it now stands.
@@ -3311,39 +3313,6 @@ async def approval_ledger_poll(request: Request) -> Response:
 
 #: 2000 paths of 500 characters, plus the other fields of one read.
 REVIEW_READ_BODY_MAX = 1_100_000
-_REVIEW_READ_FIELDS = frozenset(
-    {
-        "repo",
-        "number",
-        "head_sha",
-        "kind",
-        "verdict",
-        "from_sha",
-        "files",
-        "evidence_url",
-        "expected_reader",
-        "dry_run",
-    }
-)
-
-
-def _publish_review_head_after_read(fields: dict) -> dict:
-    """Best-effort ``unified-agent/review-head`` for a read that just committed.
-
-    The Approval Ledger poll only publishes open heads, so a read recorded
-    after a merge had no publisher and its head kept a false ERROR (task
-    #2410). This runs after the row is committed and never rolls it back: a
-    failure is reported as ``review_head: {status: error}``.
-    """
-    from .. import github_app_worker
-
-    try:
-        return github_app_worker.publish_review_head(
-            repo=fields["repo"], number=fields["number"], head_sha=fields["head_sha"]
-        )
-    except Exception as exc:  # noqa: BLE001 - the read is durable; this only reports
-        log.warning("review-head publish after a recorded read failed: %s", type(exc).__name__)
-        return {"status": "error", "error": type(exc).__name__}
 
 
 async def review_read_record(request: Request) -> Response:
@@ -3351,13 +3320,12 @@ async def review_read_record(request: Request) -> Response:
 
     The reader is the verified caller and is never taken from the body;
     ``expected_reader`` only refuses a credential that is not the one the
-    client meant to use. ``review_cli.explicit_read_refusal`` applies the same
-    rule as the hub-shell CLI, so a head that is not live is refused here too.
+    client meant to use. ``review_cli.record_verified_read`` holds the whole
+    rule, shared with ``coordination_manage(action="review_read_record")`` over
+    MCP (task #3020): the hub-shell CLI's live-head and delta-read refusals,
+    the reader allowlist, and the ``unified-agent/review-head`` publish once
+    the row commits (task #2410), which never undoes the row when it fails.
     Answers the row id, so the caller confirms the write instead of inferring it.
-
-    The row is published to ``unified-agent/review-head`` once it commits, so a
-    read recorded after the merge still clears the check (task #2410). A failed
-    publish is reported in ``review_head`` and never undoes the row.
     """
     guard = _guard_mutation(request)
     if guard is not None:
@@ -3374,71 +3342,15 @@ async def review_read_record(request: Request) -> Response:
         return _json({"error": "invalid JSON"}, status=400)
     if not isinstance(body, dict):
         return _json({"error": "request body must be a JSON object"}, status=400)
-    if "reader" in body:
-        return _json(
-            {"error": "the reader is the authenticated identity; do not name one"}, status=400
-        )
-    unknown = sorted(set(body) - _REVIEW_READ_FIELDS)
-    if unknown:
-        return _json({"error": f"unknown field(s): {', '.join(unknown)[:200]}"}, status=400)
-    expected = body.get("expected_reader")
-    if expected is not None and expected != identity:
-        return _json(
-            {"error": f"this credential is {identity!r}, not {str(expected)[:120]!r}"},
-            status=403,
-        )
-    dry_run = body.get("dry_run", False)
-    if not isinstance(dry_run, bool):
-        return _json({"error": "dry_run must be a boolean"}, status=400)
-    from .. import review_reads
-
-    kind = body.get("kind", review_reads.STEWARD_READ)
-    refused = review_reads.caller_refusal(identity, kind)
-    if refused:
-        return _json({"error": refused[:300]}, status=403)
-    fields = {
-        "repo": body.get("repo"),
-        "number": body.get("number"),
-        "head_sha": body.get("head_sha"),
-        "kind": kind,
-        "reader": identity,
-        "verdict": body.get("verdict", "pass"),
-        "from_sha": body.get("from_sha"),
-        "files": body.get("files"),
-        "evidence_url": body.get("evidence_url"),
-    }
-
-    def work() -> tuple[str | None, int | None, dict | None]:
-        from .. import review_cli
-
-        reason = review_cli.explicit_read_refusal(**fields)
-        if reason or dry_run:
-            return reason, None, None
-        row_id = review_reads.record(**fields)
-        # Only after the row is durable: a publish failure must never lose it.
-        return None, row_id, _publish_review_head_after_read(fields)
+    from .. import review_cli
 
     try:
-        reason, row_id, review_head = await anyio.to_thread.run_sync(work)
-    except ValueError as exc:
-        return _json({"error": str(exc)[:500]}, status=409)
-    except (sqlite3.Error, storage.LiveStoreError) as exc:
-        log.warning("review read not recorded: %s", type(exc).__name__)
-        return _json({"error": "could not record the read; try again"}, status=503)
-    if reason:
-        return _json({"error": reason[:500]}, status=409)
-    return _json(
-        {
-            "status": "dry-run" if dry_run else "recorded",
-            "id": row_id,
-            "repo": fields["repo"],
-            "number": fields["number"],
-            "head_sha": fields["head_sha"],
-            "kind": kind,
-            "reader": identity,
-            "review_head": review_head,
-        }
-    )
+        answer = await anyio.to_thread.run_sync(
+            lambda: review_cli.record_verified_read(identity, body)
+        )
+    except review_cli.ReadRefused as exc:
+        return _json({"error": str(exc)}, status=exc.status)
+    return _json(answer)
 
 
 async def action_approval_request(request: Request) -> Response:
@@ -5997,6 +5909,26 @@ async def messages_handoffs(request: Request) -> Response:
 NODE_CLAIM_MAX_WAIT_S = 30.0
 NODE_CLAIM_POLL_S = 1.0
 
+# Process-wide shutdown flag set by the HTTP hub's SIGTERM handler (task #3047)
+# so long-poll node handlers return a clean empty poll on the next tick instead
+# of holding sockets open until uvicorn forcefully cancels them with 500s.
+_http_shutdown_event = threading.Event()
+
+
+def signal_http_shutdown() -> None:
+    """Mark the HTTP hub as shutting down so long-poll handlers exit cleanly."""
+    _http_shutdown_event.set()
+
+
+def reset_http_shutdown() -> None:
+    """Clear the HTTP shutdown flag before starting a new hub server."""
+    _http_shutdown_event.clear()
+
+
+def http_shutting_down() -> bool:
+    """Return True once SIGTERM / server shutdown has been signalled."""
+    return _http_shutdown_event.is_set()
+
 
 async def _node_request(
     request: Request, allowed: set[str], *, device_plane: bool = True
@@ -6162,6 +6094,8 @@ async def node_claim(request: Request) -> Response:
         # claimed until its lease expired.
         if await request.is_disconnected():
             return _json({"item": None, "reason": "client_disconnected"}, status=499)
+        if http_shutting_down():
+            return _json({"item": None})
         try:
             item = await anyio.to_thread.run_sync(
                 lambda: node_queue.claim_next(
@@ -6171,7 +6105,7 @@ async def node_claim(request: Request) -> Response:
         except node_queue.NodeError as exc:
             return _node_error(exc)
         remaining = deadline - anyio.current_time()
-        if item is not None or remaining <= 0:
+        if item is not None or remaining <= 0 or http_shutting_down():
             return _json({"item": item})
         await anyio.sleep(min(NODE_CLAIM_POLL_S, remaining))
 
@@ -6189,7 +6123,7 @@ async def _node_claim_operation(
     while True:
         if await request.is_disconnected():
             return _json({"item": None, "reason": "client_disconnected"}, status=499)
-        final = reconcile or deadline - anyio.current_time() <= 0
+        final = reconcile or http_shutting_down() or deadline - anyio.current_time() <= 0
         try:
             result = await anyio.to_thread.run_sync(
                 lambda final=final: node_queue.claim_operation(
@@ -6276,6 +6210,8 @@ async def node_wake(request: Request) -> Response:
         # A client that hung up must not take offers it will never deliver.
         if await request.is_disconnected():
             return _json({"wakes": [], "reason": "client_disconnected"}, status=499)
+        if http_shutting_down():
+            return _json({"wakes": []})
         try:
             wakes = await anyio.to_thread.run_sync(
                 lambda: message_wake.due_wakes(
@@ -6285,7 +6221,7 @@ async def node_wake(request: Request) -> Response:
         except node_queue.NodeError as exc:
             return _node_error(exc)
         remaining = deadline - anyio.current_time()
-        if wakes or remaining <= 0:
+        if wakes or remaining <= 0 or http_shutting_down():
             return _json({"wakes": wakes})
         await anyio.sleep(min(NODE_CLAIM_POLL_S, remaining))
 

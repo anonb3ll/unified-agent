@@ -682,6 +682,14 @@ zero provider spend while the local Ollama leg of `llm_client` answers:
   hook (any failure exits 0 — session end is never blocked). It reads the hub URL and
   bearer token from the existing `~/.claude.json` `unified-agent` MCP registration; no
   new secret. Wiring it into `~/.claude/settings.json` is a manual, reviewed step.
+- On a hub that does not serve `/api/session-capture` (the Rust hub answers 404, 405
+  or 501), the hook saves a plain note through `POST /api/tools/memory_save` instead. The
+  note holds the session id, project, branch, task and the agent's last message, with no
+  model summary. Its idempotency key is `session-capture:<session id>:<closing message hash>`:
+  a replayed end writes once, and a resumed session that ends again writes a new note. The
+  project is the enclosing checkout, even from a `.worktrees/` directory. A session with no
+  assistant text saves nothing, and a failed save is logged to
+  `~/.cache/ua-session-capture.log` (#3066).
 - If every provider leg is unreachable the endpoint returns `502` with the `route` —
   it fails loud, it does not store an empty note.
 
@@ -784,11 +792,11 @@ Unlisted lanes have no lane cap. See [configuration.md](configuration.md).
 The fleet cap (task #1838) puts a fleet-wide limit on the direct-claim path.
 Before it, each agent could hold `UA_AGENT_WIP_MAX` tasks and
 `UA_DISPATCH_MAX_LIVE_RUNS` counted only `dispatch_runs`, so direct claims by
-several agents could reach six live runs with no signal. The soft cap defaults
-to the same number as `UA_DISPATCH_MAX_LIVE_RUNS`, but the two are separate
-gates over different ledgers: the fleet cap counts live claimed tasks, the
-dispatcher ceiling counts `dispatch_runs` launch slots. They do not share or
-combine a slot pool. The rules:
+several agents could reach six live runs with no signal. The fleet soft cap
+defaults to 40 (task #2759); it no longer borrows `UA_DISPATCH_MAX_LIVE_RUNS`
+(default 2). The two are separate gates over different ledgers: the fleet
+cap counts live claimed tasks, the dispatcher ceiling counts `dispatch_runs`
+launch slots. They do not share or combine a slot pool. The rules:
 
 - **Count.** Claimed `doing` rows across every agent and lane whose lease has
   not expired, plus unarchived `doing` rows with no claimant that were written

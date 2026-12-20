@@ -49,6 +49,12 @@ as informational events and are never actionable for any bot.
 | `ua-anomaly-check` | [`../anomaly-check-cron.sh`](../anomaly-check-cron.sh) | every 30 min | no |
 | `ua-dispatch-tick` | [`../dispatch-tick-cron.sh`](../dispatch-tick-cron.sh) | every 2 min | no |
 
+`ua-review-pipeline` flocks so a slow scan cannot overlap the next 15-minute
+tick, and bounds `unified-agent-review scan` with `UA_REVIEW_SCAN_TIMEOUT_S`
+(default 4 h) when `timeout` is on `PATH`. The oneshot still exits 0 on
+timeout; watch `$UA_HOME/review.log` for `FAIL scan-timeout`. See
+[`docs/automation.md`](../../docs/automation.md#cron-wrapper-deployreview-pipeline-cronsh).
+
 `ua-dispatch-tick` (task #603) is the only unit here whose firing can start an
 agent process, and it is doubly gated. The script does not pass `--force`, so
 with `UA_DISPATCH_SCHEDULER_ENABLED` unset or `0` a tick reports `disabled` and

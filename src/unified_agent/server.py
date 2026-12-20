@@ -1,11 +1,13 @@
 """unified-agent: an agent-operations platform whose MCP adapter serves every registered IDE, with HTTP/JSON, CLI, Web UI, and SDK surfaces over the same core."""
 
+import faulthandler
 import functools
 import inspect
 import logging
 import os
 import re
 import sys
+import threading
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
@@ -2526,8 +2528,47 @@ def _bind_trusted_proxy_socket(path):
     return sock
 
 
+def _arm_shutdown_watchdog(timeout_s: float) -> threading.Timer:
+    """Bound post-uvicorn teardown after SIGTERM (task #3047).
+
+    After uvicorn finishes its graceful shutdown, ``asyncio.Runner.close()``
+    (including ``shutdown_default_executor``), ``finally`` blocks, ``atexit``
+    hooks, and Python's interpreter-exit join of non-daemon worker threads
+    (such as ``anyio.WorkerThread`` or ``concurrent.futures`` workers) still
+    run. If any of those stall, systemd/launchd silently SIGKILLs the hub at
+    30 s. This daemon timer waits ``timeout_s`` seconds for normal exit, then
+    dumps every thread's stack trace via ``faulthandler`` and exits 0.
+    """
+
+    def _force_exit_on_stall() -> None:
+        current = threading.current_thread()
+        stuck = [
+            f"{t.name}(daemon={t.daemon})"
+            for t in threading.enumerate()
+            if t is not current and t.is_alive()
+        ]
+        try:
+            sys.stderr.write(
+                f"ua-hub: teardown exceeded {timeout_s:g}s after uvicorn shutdown; "
+                f"alive threads: {', '.join(stuck) or 'none'}. "
+                "Dumping thread tracebacks and forcing exit.\n"
+            )
+            faulthandler.dump_traceback(file=sys.stderr, all_threads=True)
+            sys.stderr.flush()
+            sys.stdout.flush()
+        except Exception:
+            pass
+        os._exit(0)
+
+    timer = threading.Timer(timeout_s, _force_exit_on_stall)
+    timer.name = "ua-shutdown-watchdog"
+    timer.daemon = True
+    timer.start()
+    return timer
+
+
 def _serve_http_hub() -> None:
-    """Serve the streamable-HTTP hub with a bounded graceful shutdown (task #1812).
+    """Serve the streamable-HTTP hub with a bounded graceful shutdown (task #1812, #3047).
 
     Equivalent to ``mcp.run(transport="streamable-http", **_http_settings())``
     except for ``timeout_graceful_shutdown``: the SDK builds its uvicorn config
@@ -2540,14 +2581,19 @@ def _serve_http_hub() -> None:
     After a graceful shutdown uvicorn re-raises the captured SIGTERM under the
     handler that was installed before it started. With the default handler
     that kills the process on the spot and the caller's ``finally`` never
-    runs, so SIGTERM is mapped to ``SystemExit(0)`` for the duration.
+    runs, so SIGTERM is mapped to ``SystemExit(0)`` for the duration, and a
+    bounded teardown watchdog ensures stuck non-daemon threads or atexit hooks
+    dump their tracebacks and exit cleanly before systemd/launchd SIGKILLs.
     """
     import signal
 
     import anyio
     import uvicorn
 
+    from .webui import routes as webui_routes
+
     settings = _http_settings()
+    teardown_timeout_s = config.http_teardown_timeout_s()
     uvicorn_kwargs: dict = {
         "host": settings["host"],
         "port": settings["port"],
@@ -2579,12 +2625,32 @@ def _serve_http_hub() -> None:
     if proxy_socket is not None:
         sockets.append(_bind_trusted_proxy_socket(proxy_socket))
 
+    watchdog_armed = False
+
     def _exit_after_shutdown(signum, frame):
+        nonlocal watchdog_armed
+        webui_routes.signal_http_shutdown()
+        if not watchdog_armed:
+            watchdog_armed = True
+            _arm_shutdown_watchdog(teardown_timeout_s)
         raise SystemExit(0)
+
+    class _HubUvicornServer(uvicorn.Server):
+        def handle_exit(self, sig: int, frame: object) -> None:
+            webui_routes.signal_http_shutdown()
+            super().handle_exit(sig, frame)
+
+    # Planner statistics go stale or missing on a long-lived store, and the
+    # hub then scans event_log on hot paths (task #2993). The first refresh
+    # finishes before serve(), so it does not contend with requests.
+    from . import planner_stats
+
+    planner_stats.start()
+    webui_routes.reset_http_shutdown()
 
     previous = signal.signal(signal.SIGTERM, _exit_after_shutdown)
     try:
-        serve = uvicorn.Server(uvicorn_config).serve
+        serve = _HubUvicornServer(uvicorn_config).serve
         anyio.run(functools.partial(serve, sockets=sockets))
     finally:
         signal.signal(signal.SIGTERM, previous)

@@ -288,3 +288,217 @@ class TestHttpGracefulShutdown:
         assert proc.returncode == 0, out
         assert "CLEANUP-RAN" in out
         assert elapsed < 8, f"shutdown took {elapsed:.1f}s"
+
+
+class TestHttpTeardownWatchdog:
+    """Task #3047: bound post-uvicorn teardown after SIGTERM and drain long-polls."""
+
+    def test_teardown_timeout_default_and_override(self, monkeypatch):
+        monkeypatch.delenv("UA_HTTP_TEARDOWN_TIMEOUT_S", raising=False)
+        assert config.http_teardown_timeout_s() == config.HTTP_TEARDOWN_TIMEOUT_DEFAULT_S
+        monkeypatch.setenv("UA_HTTP_TEARDOWN_TIMEOUT_S", "1")
+        assert config.http_teardown_timeout_s() == 1
+        monkeypatch.setenv("UA_HTTP_TEARDOWN_TIMEOUT_S", "20")
+        assert config.http_teardown_timeout_s() == config.HTTP_TEARDOWN_TIMEOUT_MAX_S
+
+    @pytest.mark.parametrize("raw", ["0", "-1", "soon", "21", "60"])
+    def test_teardown_timeout_invalid_rejected_loudly(self, monkeypatch, raw):
+        monkeypatch.setenv("UA_HTTP_TEARDOWN_TIMEOUT_S", raw)
+        with pytest.raises(ValueError, match="UA_HTTP_TEARDOWN_TIMEOUT_S"):
+            config.http_teardown_timeout_s()
+
+    def test_sigterm_with_hung_non_daemon_thread_dumps_tracebacks_and_exits(self, tmp_path):
+        """A non-daemon thread blocked at interpreter exit is dumped and exited cleanly."""
+        import os
+        import signal
+        import socket
+        import subprocess
+        import sys
+        import time
+
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        script = tmp_path / "serve_hung_thread.py"
+        script.write_text(
+            "import threading\n"
+            "from unified_agent import server\n"
+            "blocker = threading.Event()\n"
+            "async def app(scope, receive, send):\n"
+            "    if scope['type'] == 'lifespan':\n"
+            "        while True:\n"
+            "            msg = await receive()\n"
+            "            if msg['type'] == 'lifespan.startup':\n"
+            "                await send({'type': 'lifespan.startup.complete'})\n"
+            "            else:\n"
+            "                await send({'type': 'lifespan.shutdown.complete'})\n"
+            "                return\n"
+            "    t = threading.Thread(target=blocker.wait, name='stuck-nondaemon-worker', daemon=False)\n"
+            "    t.start()\n"
+            "    await send({'type': 'http.response.start', 'status': 200, 'headers': []})\n"
+            "    await send({'type': 'http.response.body', 'body': b'ok', 'more_body': False})\n"
+            "server.mcp.streamable_http_app = lambda: app\n"
+            "try:\n"
+            "    server._serve_http_hub()\n"
+            "finally:\n"
+            "    print('CLEANUP-RAN', flush=True)\n"
+        )
+        env = {
+            **os.environ,
+            "UA_HTTP_HOST": "127.0.0.1",
+            "UA_HTTP_PORT": str(port),
+            "UA_HTTP_GRACEFUL_SHUTDOWN_S": "1",
+            "UA_HTTP_TEARDOWN_TIMEOUT_S": "1",
+        }
+        proc = subprocess.Popen(
+            [sys.executable, str(script)],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        try:
+            deadline = time.monotonic() + 30
+            conn = None
+            while conn is None:
+                try:
+                    conn = socket.create_connection(("127.0.0.1", port), timeout=1)
+                except OSError:
+                    if time.monotonic() > deadline or proc.poll() is not None:
+                        raise
+                    time.sleep(0.02)
+            conn.sendall(b"GET /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            assert conn.recv(64).startswith(b"HTTP/1.1 200")
+            conn.close()
+            started = time.monotonic()
+            proc.send_signal(signal.SIGTERM)
+            out, _ = proc.communicate(timeout=15)
+            elapsed = time.monotonic() - started
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+        assert proc.returncode == 0, out
+        assert "CLEANUP-RAN" in out
+        assert "teardown exceeded 1s after uvicorn shutdown" in out
+        assert "stuck-nondaemon-worker(daemon=False)" in out
+        assert "Thread " in out or "Current thread" in out
+        assert elapsed < 8, f"shutdown took {elapsed:.1f}s"
+
+    def test_sigterm_with_hung_default_executor_exits_within_teardown_budget(self, tmp_path):
+        """A stuck asyncio default-executor call inside Runner.close() is bounded by the watchdog."""
+        import os
+        import signal
+        import socket
+        import subprocess
+        import sys
+        import time
+
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        script = tmp_path / "serve_hung_executor.py"
+        script.write_text(
+            "import asyncio, threading\n"
+            "from unified_agent import server\n"
+            "blocker = threading.Event()\n"
+            "async def app(scope, receive, send):\n"
+            "    if scope['type'] == 'lifespan':\n"
+            "        while True:\n"
+            "            msg = await receive()\n"
+            "            if msg['type'] == 'lifespan.startup':\n"
+            "                await send({'type': 'lifespan.startup.complete'})\n"
+            "            else:\n"
+            "                await send({'type': 'lifespan.shutdown.complete'})\n"
+            "                return\n"
+            "    asyncio.get_running_loop().run_in_executor(None, blocker.wait)\n"
+            "    await send({'type': 'http.response.start', 'status': 200, 'headers': []})\n"
+            "    await send({'type': 'http.response.body', 'body': b'ok', 'more_body': False})\n"
+            "server.mcp.streamable_http_app = lambda: app\n"
+            "server._serve_http_hub()\n"
+        )
+        env = {
+            **os.environ,
+            "UA_HTTP_HOST": "127.0.0.1",
+            "UA_HTTP_PORT": str(port),
+            "UA_HTTP_GRACEFUL_SHUTDOWN_S": "1",
+            "UA_HTTP_TEARDOWN_TIMEOUT_S": "1",
+        }
+        proc = subprocess.Popen(
+            [sys.executable, str(script)],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        try:
+            deadline = time.monotonic() + 30
+            conn = None
+            while conn is None:
+                try:
+                    conn = socket.create_connection(("127.0.0.1", port), timeout=1)
+                except OSError:
+                    if time.monotonic() > deadline or proc.poll() is not None:
+                        raise
+                    time.sleep(0.02)
+            conn.sendall(b"GET /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            assert conn.recv(64).startswith(b"HTTP/1.1 200")
+            conn.close()
+            started = time.monotonic()
+            proc.send_signal(signal.SIGTERM)
+            out, _ = proc.communicate(timeout=15)
+            elapsed = time.monotonic() - started
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+        assert proc.returncode == 0, out
+        assert "teardown exceeded 1s after uvicorn shutdown" in out
+        assert "Thread " in out or "Current thread" in out
+        assert elapsed < 8, f"shutdown took {elapsed:.1f}s"
+
+    def test_node_long_polls_return_promptly_on_shutdown(self, monkeypatch):
+        """Long-poll node_claim and node_wake return clean empty 200s once shutdown is signalled."""
+        import json
+        import time
+
+        import anyio
+
+        from unified_agent.webui import routes as webui_routes
+
+        class _FakeRequest:
+            def __init__(self, payload: dict):
+                self._payload = payload
+
+            async def is_disconnected(self) -> bool:
+                return False
+
+        async def _fake_node_request(request, allowed, *, device_plane=True):
+            return request._payload, "Desktop_agent3", None
+
+        monkeypatch.setattr(webui_routes, "_node_request", _fake_node_request)
+        monkeypatch.setattr(webui_routes, "_device_binding_name", lambda: None)
+
+        webui_routes.reset_http_shutdown()
+        assert webui_routes.http_shutting_down() is False
+        try:
+            webui_routes.signal_http_shutdown()
+            assert webui_routes.http_shutting_down() is True
+
+            started = time.monotonic()
+            claim_resp = anyio.run(
+                webui_routes.node_claim, _FakeRequest({"node": "n1", "wait_s": 10})
+            )
+            wake_resp = anyio.run(
+                webui_routes.node_wake,
+                _FakeRequest({"node": "n1", "wait_s": 10, "offer_version": 3}),
+            )
+            elapsed = time.monotonic() - started
+
+            assert claim_resp.status_code == 200
+            assert json.loads(claim_resp.body) == {"item": None}
+            assert wake_resp.status_code == 200
+            assert json.loads(wake_resp.body) == {"wakes": []}
+            assert elapsed < 1.0, f"long-poll did not exit immediately on shutdown ({elapsed:.2f}s)"
+        finally:
+            webui_routes.reset_http_shutdown()

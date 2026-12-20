@@ -21,6 +21,7 @@ default (``allow_operator_email=True``).
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import subprocess
 import sys
@@ -35,6 +36,8 @@ _NOREPLY = re.compile(
     r"(?:@users\.noreply\.github\.com|noreply@github\.com|web-flow@github\.com)$",
     re.IGNORECASE,
 )
+# A pull_request run sets GITHUB_REF to the pull request's merge or head ref.
+_PULL_REF = re.compile(r"refs/pull/([0-9]+)/(?:merge|head)")
 
 
 def _exempt(name: str, email: str) -> bool:
@@ -84,6 +87,10 @@ def _prepare_range(root: Path, base: str, head: str) -> subprocess.CompletedProc
     # A shallow checkout or force push may not carry the previous commit.
     _git(root, "fetch", "--no-tags", "--deepen=200", "origin")
     _git(root, "fetch", "--no-tags", "origin", base)
+    # A fork's head is on no branch of origin, only under the pull request's ref.
+    pull = _PULL_REF.fullmatch(os.environ.get("GITHUB_REF", ""))
+    if pull:
+        _git(root, "fetch", "--no-tags", "origin", f"refs/pull/{pull[1]}/head")
     return _git(root, "rev-list", "--reverse", "--end-of-options", rev, "--")
 
 

@@ -278,6 +278,7 @@ modules = [
     "team_policy",  # teams block parsing and validation for policy revisions (#1736)
     "storage",
     "storage_backup",
+    "planner_stats",  # periodic ANALYZE/PRAGMA optimize on the hub store (#2993)
     "constraint_migration",  # one-shot #1433 key-constraint rebuild storage.init_db runs (#2326)
     "org_partition",  # the storage chokepoint for org_id on a partitioned store (#1433)
     "org_partition_migration",  # the explicit sentinel backfill and its downgrade (#1433)
@@ -410,6 +411,11 @@ why = "coordination_manage exposes enrolled-device diagnostics and operator atte
 from = "review_head_status"
 to = "shipping_preflight_cli"
 why = "The review-head rule lives in one place, beside its tests, in shipping_preflight_cli (#2259): the poll's required check asks that gate through its strict review_head_check entry point (#2320) instead of holding a second copy of the rule; the import is lazy, inside the one call."
+
+[[seam]]
+from = "post_init"
+to = "review_cli"
+why = "coordination_manage's review_read_record (#3020) records a PR review read as the verified MCP caller through review_cli.record_verified_read, the one hub-side path POST /api/review/reads also runs. tools.graph may not import the CLI, so review_cli installs the recorder in tools.graph when imported, and post_init.register_kernel_handlers imports it lazily in every entry point that registers the default hooks, as it does github_app_fastpath."
 
 [[seam]]
 from = "post_init"

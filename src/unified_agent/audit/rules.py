@@ -221,11 +221,20 @@ VENDOR_KEY_RX = re.compile(
 # bounded and the token sits next to its anchor: an unbounded gap before the
 # token backtracked quadratically on a long line of repeated `assert` (PR #1643
 # review, M2).
+# A quoted value must be the whole argument: it is followed by `,` or `)`, so
+# `assertNotIn("v" + "-suffix", out)` (a longer value) does not qualify (#2891).
+_WHOLE_ARG = r"(?=\s*[,)])"
 NEGATIVE_ASSERTION_TEMPLATES = (
     # JS/TS: expect(x).not.toContain("v"), and the same matcher family.
-    r"not\s*\.\s*(?:toContain|toInclude|toMatch|toEqual|toStrictEqual)\s*\(\s*{q}",
-    # unittest: assertNotIn("v", ...), assertNotRegex(...), assertNotContains(...).
-    r"assertNot(?:In|Regex|Contains)\s*\(\s*{q}",
+    r"not\s*\.\s*(?:toContain|toInclude|toMatch|toEqual|toStrictEqual)\s*\(\s*{q}" + _WHOLE_ARG,
+    # unittest: assertNotIn("v", container) takes the member first.
+    r"assertNotIn\s*\(\s*{q}" + _WHOLE_ARG,
+    # unittest assertNotRegex(text, regex) and Django assertNotContains(response,
+    # text) take the absent value SECOND; as the first argument it is the text
+    # being searched, which says nothing about absence (#2891). The first
+    # argument admits no parentheses, so the comma inside `render(out, "v")` is
+    # never read as the separator; a call there simply does not qualify.
+    r"assertNot(?:Regex|Contains)\s*\(\s*[A-Za-z_$][\w.$\[\]'\"]*\s*,\s*{q}" + _WHOLE_ARG,
     # pytest/plain: assert "v" not in result. The token is the assert's own
     # operand, so a `"v" not in` message on a positive assert does not qualify.
     # Whitespace is bounded on purpose: `\s*\(?\s*` split a long run (with no
@@ -233,9 +242,10 @@ NEGATIVE_ASSERTION_TEMPLATES = (
     r"\bassert[ \t]{{0,8}}(?:\([ \t]{{0,8}})?{q}[ \t]+not[ \t]+in\b",
     # Rust: assert!(!out.contains("v")). The `!` must open the contains()
     # expression, so `assert!(!a.is_empty() && b.contains("v"))` stays positive.
-    r"assert!\s*\(\s*!\s*[A-Za-z_$][\w.$\[\]'\"()]*\s*\.\s*contains\s*\(\s*{q}",
+    r"assert!\s*\(\s*!\s*[A-Za-z_$][\w.$\[\]'\"()]*\s*\.\s*contains\s*\(\s*{q}" + _WHOLE_ARG,
     # JS: assert(!out.includes("v")), inside an assertion rather than a bare `if`.
-    r"\bassert\s*\(\s*!\s*[A-Za-z_$][\w.$\[\]'\"()]*\s*\.\s*(?:includes|contains)\s*\(\s*{q}",
+    r"\bassert\s*\(\s*!\s*[A-Za-z_$][\w.$\[\]'\"()]*\s*\.\s*(?:includes|contains)\s*\(\s*{q}"
+    + _WHOLE_ARG,
 )
 
 
@@ -245,33 +255,290 @@ def _assertion_patterns(token: str) -> tuple[re.Pattern[str], ...]:
     return tuple(re.compile(template.format(q=arg)) for template in NEGATIVE_ASSERTION_TEMPLATES)
 
 
-def _match_starts_code(line: str, start: int) -> bool:
+# Comment syntax by file suffix (#2892): `#` starts a line comment only in
+# Python-like / hash-comment files (so Rust `r#"..."#` and JS `this.#x` do not
+# cut the scan short), and `//` starts a line comment only in slash-comment
+# files (so Python floor division `a // b` does not hide a later `"""`).
+_HASH_COMMENT_SUFFIXES = frozenset(
+    {
+        ".py",
+        ".pyi",
+        ".pyw",
+        ".rb",
+        ".sh",
+        ".bash",
+        ".zsh",
+        ".yml",
+        ".yaml",
+        ".toml",
+        ".pl",
+        ".pm",
+        ".r",
+        ".ps1",
+        ".coffee",
+        ".ex",
+        ".exs",
+        ".jl",
+        ".nim",
+        ".cr",
+        ".ini",
+        ".cfg",
+        ".conf",
+        ".php",
+    }
+)
+_SLASH_COMMENT_SUFFIXES = frozenset(
+    {
+        ".js",
+        ".jsx",
+        ".mjs",
+        ".cjs",
+        ".ts",
+        ".tsx",
+        ".mts",
+        ".cts",
+        ".rs",
+        ".go",
+        ".java",
+        ".kt",
+        ".kts",
+        ".c",
+        ".h",
+        ".cc",
+        ".cpp",
+        ".cxx",
+        ".hh",
+        ".hpp",
+        ".hxx",
+        ".cs",
+        ".m",
+        ".mm",
+        ".swift",
+        ".scala",
+        ".groovy",
+        ".dart",
+        ".zig",
+        ".sol",
+        ".proto",
+        ".php",
+    }
+)
+# Bounded Rust character literal (`'a'`, `'\''`, `'\x27'`, `'\u{27}'`) so a
+# Rust lifetime (`'a`, `'static`) does not consume the rest of a line.
+_RUST_CHAR_RX = re.compile(r"'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]{1,16}\}|.)|[^'\\])'")
+
+
+def _file_suffix(relpath: str) -> str:
+    return PurePosixPath(relpath.replace("\\", "/")).suffix.lower()
+
+
+def _rust_raw_opener(
+    line: str, i: int, limit: int, *, allow_zero_hashes: bool
+) -> tuple[int, str] | None:
+    """If ``line[i:limit]`` starts a Rust raw string (``r"..."``, ``r#"..."#``,
+    ``br#"..."#``, ``cr#"..."#``), return ``(next_index, closing_delimiter)``.
+    """
+    if i > 0 and (line[i - 1].isalnum() or line[i - 1] == "_"):
+        return None
+    if line[i] == "r":
+        j = i + 1
+    elif line[i] in "bc" and i + 1 < limit and line[i + 1] == "r":
+        j = i + 2
+    else:
+        return None
+    hashes = 0
+    while j < limit and line[j] == "#":
+        hashes += 1
+        j += 1
+    if j < limit and line[j] == '"' and (hashes > 0 or allow_zero_hashes):
+        return j + 1, '"' + "#" * hashes
+    return None
+
+
+def _scan_line(
+    line: str,
+    limit: int,
+    blocks: list[tuple[str, str | int]],
+    *,
+    hash_comment: bool,
+    slash_comment: bool,
+    is_rust: bool,
+    is_go: bool,
+) -> bool:
+    """Advance multi-line ``blocks`` state across ``line[:limit]``.
+
+    Returns True when ``limit`` is reached in top-level code (not inside a
+    comment, single-line string, multi-line literal/comment, or template
+    interpolation).
+    """
+    i = 0
+    while i < limit:
+        if blocks and blocks[-1][0] != "interp":
+            kind, state = blocks[-1]
+            if kind == "triple":
+                delim = str(state)
+                if line[i] == "\\":
+                    i += 2
+                elif line.startswith(delim, i, limit):
+                    i += 3
+                    blocks.pop()
+                else:
+                    i += 1
+            elif kind == "comment":
+                if is_rust:
+                    depth = int(state)
+                    while i < limit:
+                        if line.startswith("/*", i, limit):
+                            depth += 1
+                            i += 2
+                        elif line.startswith("*/", i, limit):
+                            depth -= 1
+                            i += 2
+                            if depth == 0:
+                                blocks.pop()
+                                break
+                        else:
+                            i += 1
+                    else:
+                        blocks[-1] = ("comment", depth)
+                        break
+                else:
+                    end = line.find("*/", i, limit)
+                    if end < 0:
+                        break
+                    i = end + 2
+                    blocks.pop()
+            elif kind == "raw":
+                closer = str(state)
+                end = line.find(closer, i, limit)
+                if end < 0:
+                    break
+                i = end + len(closer)
+                blocks.pop()
+            elif kind == "backtick":
+                if is_go:
+                    end = line.find("`", i, limit)
+                    if end < 0:
+                        break
+                    i = end + 1
+                    blocks.pop()
+                elif line[i] == "\\":
+                    i += 2
+                elif line[i] == "`":
+                    i += 1
+                    blocks.pop()
+                elif line.startswith("${", i, limit):
+                    i += 2
+                    blocks.append(("interp", 1))
+                else:
+                    i += 1
+            continue
+
+        ch = line[i]
+        if blocks and blocks[-1][0] == "interp":
+            if ch == "{":
+                blocks[-1] = ("interp", int(blocks[-1][1]) + 1)
+                i += 1
+                continue
+            if ch == "}":
+                depth = int(blocks[-1][1]) - 1
+                if depth == 0:
+                    blocks.pop()
+                else:
+                    blocks[-1] = ("interp", depth)
+                i += 1
+                continue
+
+        if line.startswith('"""', i, limit) or line.startswith("'''", i, limit):
+            blocks.append(("triple", line[i : i + 3]))
+            i += 3
+        elif line.startswith("/*", i, limit):
+            blocks.append(("comment", 1))
+            i += 2
+        elif (hash_comment and ch == "#") or (slash_comment and line.startswith("//", i, limit)):
+            return False
+        elif not hash_comment and (
+            raw := _rust_raw_opener(line, i, limit, allow_zero_hashes=is_rust)
+        ):
+            i, closer = raw
+            blocks.append(("raw", closer))
+        elif ch == "`":
+            blocks.append(("backtick", ""))
+            i += 1
+        elif is_rust and ch == "'":
+            m = _RUST_CHAR_RX.match(line, i, limit)
+            i = m.end() if m else i + 1
+        elif ch in "\"'":
+            i += 1
+            while i < limit and line[i] != ch:
+                i += 2 if line[i] == "\\" else 1
+            if i >= limit:
+                return False
+            i += 1
+        else:
+            i += 1
+    return not blocks
+
+
+def _match_starts_code(line: str, start: int, relpath: str = "") -> bool:
     """Whether ``start`` names code on ``line``.
 
-    A comment, or a string that merely holds the call, is not an assertion (PR
-    #1643 review): the scanner walks the line tracking quote state, so a match
-    that begins inside a literal or after ``#``/``//`` is rejected.
+    A comment, or a string/template/raw literal that merely holds the call, is
+    not an assertion (PR #1643 review, #2892): the scanner walks ``line[:start]``
+    using the comment syntax for ``relpath`` (unknown suffixes reject both ``#``
+    and ``//`` to err toward keeping findings high).
     """
-    quote = ""
-    i = 0
-    while i < start:
-        ch = line[i]
-        if quote:
-            if ch == "\\":
-                i += 2
-                continue
-            if ch == quote:
-                quote = ""
-        elif ch in "\"'`":
-            quote = ch
-        elif ch == "#" or (ch == "/" and line[i + 1 : i + 2] == "/"):
-            return False
-        i += 1
-    return not quote
+    suffix = _file_suffix(relpath)
+    unknown = suffix not in _HASH_COMMENT_SUFFIXES and suffix not in _SLASH_COMMENT_SUFFIXES
+    return _scan_line(
+        line,
+        start,
+        [],
+        hash_comment=suffix in _HASH_COMMENT_SUFFIXES or unknown,
+        slash_comment=suffix in _SLASH_COMMENT_SUFFIXES or unknown,
+        is_rust=suffix == ".rs",
+        is_go=suffix == ".go",
+    )
+
+
+def _block_starts(lines: list[str], relpath: str = "") -> list[bool]:
+    """For each line, whether it begins inside a multi-line string or comment.
+
+    ``_match_starts_code`` judges one line at a time, so an assertion written
+    inside a triple-quoted string, JS backtick template literal, Rust raw
+    string, or ``/* */`` block read as code (#2891, #2892). Line comments follow
+    ``relpath``'s suffix so ``#`` in Rust/JS and ``//`` in Python cannot cut the
+    scan short before an opener (unknown suffixes treat neither as a line
+    comment here, erring toward keeping a finding high).
+    """
+    suffix = _file_suffix(relpath)
+    hash_comment = suffix in _HASH_COMMENT_SUFFIXES
+    slash_comment = suffix in _SLASH_COMMENT_SUFFIXES
+    is_rust = suffix == ".rs"
+    is_go = suffix == ".go"
+    starts: list[bool] = []
+    blocks: list[tuple[str, str | int]] = []
+    for line in lines:
+        starts.append(bool(blocks))
+        _scan_line(
+            line,
+            len(line),
+            blocks,
+            hash_comment=hash_comment,
+            slash_comment=slash_comment,
+            is_rust=is_rust,
+            is_go=is_go,
+        )
+    return starts
 
 
 def _asserted_absent(
-    lines: list[str], index: int, value: str, relpath: str, hit_lines: Container[int]
+    lines: list[str],
+    index: int,
+    value: str,
+    relpath: str,
+    hit_lines: Container[int],
+    block_starts: list[bool] | None = None,
 ) -> bool:
     """Whether ``relpath`` is a test that asserts ``value`` is absent near ``index``.
 
@@ -286,15 +553,17 @@ def _asserted_absent(
     if not FIXTURE_PATH_RX.search(relpath.replace(os.sep, "/")):
         return False
     patterns = _assertion_patterns(token)
+    if block_starts is None:
+        block_starts = _block_starts(lines, relpath)
     low = max(0, index - FIXTURE_WINDOW)
     high = min(len(lines), index + FIXTURE_WINDOW + 1)
     for pos in range(low, high):
-        if pos == index or pos in hit_lines:
+        if pos == index or pos in hit_lines or block_starts[pos]:
             continue
         line = lines[pos]
         for pattern in patterns:
             match = pattern.search(line)
-            if match and _match_starts_code(line, match.start()):
+            if match and _match_starts_code(line, match.start(), relpath):
                 return True
     return False
 
@@ -317,10 +586,18 @@ def check_secrets(relpath: str, text: str):
                 values.setdefault(value, name)
         if values:
             hits[i] = values
+    # Block state is computed once per file, and only when a hit could be excused.
+    blocks = (
+        _block_starts(lines, relpath)
+        if hits and FIXTURE_PATH_RX.search(relpath.replace(os.sep, "/"))
+        else None
+    )
     for i, values in hits.items():
         # Membership in the dict is membership in its keys: no extra set, and no
         # quadratic rescan for the alibi exclusion.
-        excused = {value: _asserted_absent(lines, i, value, relpath, hits) for value in values}
+        excused = {
+            value: _asserted_absent(lines, i, value, relpath, hits, blocks) for value in values
+        }
         hidden = [value for value, ok in excused.items() if not ok]
         fixture = not hidden
         # One finding per line is enough, but it names a value that is not

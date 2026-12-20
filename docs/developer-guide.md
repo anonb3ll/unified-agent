@@ -11,6 +11,7 @@ needed to keep a new tool, safety change, or operator feature maintainable.
 | Read configuration | [`config.py`](../src/unified_agent/config.py) |
 | Enforce filesystem and command limits | [`safety.py`](../src/unified_agent/safety.py) |
 | Store durable state | [`storage.py`](../src/unified_agent/storage.py) |
+| Keep SQLite planner statistics current | [`planner_stats.py`](../src/unified_agent/planner_stats.py) (HTTP hub only) |
 | Implement public operations | [`tools/`](../src/unified_agent/tools/) |
 | Approved-dispatch spawn, sandbox, report | [`dispatch/`](../src/unified_agent/dispatch/) |
 | LangGraph pilot + governed MCP tools | [`langgraph_pilot.py`](../src/unified_agent/langgraph_pilot.py), [`langgraph_dispatch.py`](../src/unified_agent/langgraph_dispatch.py), [`langgraph_workflow.py`](../src/unified_agent/langgraph_workflow.py), [`tools/langgraph.py`](../src/unified_agent/tools/langgraph.py) |
@@ -114,6 +115,11 @@ and its tests before editing.
 - A command must run with `shell=False`.
 - An HTTP change must preserve the public-path and authenticated-path split.
 - An audit rule must have one clear owner to prevent duplicate findings.
+- A test that holds a secret-shaped fixture grades `SECRETS-KEY` low only
+  when a nearby negative assertion takes that quoted value as a whole
+  argument in code (`assertNotRegex`/`assertNotContains`: second argument;
+  never a concatenated argument, a comment, or a string). See
+  [security.md](security.md#security_audit-rule-catalog).
 
 Add regression tests for an allowed case and a rejected case. Read
 [Security model](security.md) and the existing safety tests before review.

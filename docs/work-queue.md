@@ -29,8 +29,14 @@ in `tz`, `UA_OPERATOR_TZ` or the host zone, so work created at 23:30 local
 `queue_hygiene.queue_pressure()` is a read over existing rows. It adds no
 table and writes nothing. It reports queue depth by status and lane, the oldest
 open task per claimable lane, claim ages, per-agent and per-lane WIP against
-`UA_AGENT_WIP_MAX` / `UA_LANE_WIP`, contention (live tasks claimed by two or
-more agents in 7 days), and routine intake.
+each agent's effective cap (`UA_AGENT_WIP_MAX`, default 20, or that label's
+`UA_AGENT_WIP_OVERRIDES` value) and `UA_LANE_WIP`, contention (live tasks
+claimed by two or more agents in 7 days), and routine intake.
+`queue_pressure` reports `agents[].wip_max` from
+`config.agent_wip_max_for()`, so a lead agent with a higher override is not
+flagged `at_cap` against the default. `system_doctor` row `wip_policy` is
+the same numbers the claim gate enforces. See
+[configuration.md](configuration.md).
 
 It separates two kinds of finding:
 

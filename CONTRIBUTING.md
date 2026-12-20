@@ -216,7 +216,7 @@ requests use review and targeted tests while waiting for that release gate
 Nobody merges their own change without review. This applies to maintainers
 too.
 
-Some documents in `docs/` (such as [COLLABORATION.md](docs/COLLABORATION.md))
+Some documents in `docs/` (such as COLLABORATION.md)
 describe how the maintainers coordinate their own fleet of agents. You do not
 need to follow them to contribute.
 

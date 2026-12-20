@@ -11,6 +11,7 @@ src/unified_agent/
   config.py        UA_* env vars, hard limits, path helpers
   safety.py        Sandbox + allowlist chokepoints (see security.md)
   storage.py       SQLite schema (memory/tasks/workspace_symbols), migrations, connect()
+  planner_stats.py HTTP-hub PRAGMA optimize so SQLite keeps index stats (task #2993)
   tenant_tables.py Tenancy of every table (partitioned/derived/accelerator/global); see below
   embeddings.py     fastembed vector generation, cosine similarity (lazy-loaded model)
                     memory_vec: sqlite-vec accelerated KNN mirror of memory_embeddings,
@@ -201,9 +202,16 @@ is published:
 python3 -I -S scripts/check_commit_identity.py --allow-email ADDRESS
 ```
 
-See [COLLABORATION.md](COLLABORATION.md) for accepted pairs, operator-name
+See COLLABORATION.md for accepted pairs, operator-name
 setup on GitHub web merges, and how to allow a legacy identity already on
 `main`.
+
+The public-release gates are a different contract:
+`scripts/check_public_commit_identity.py` (Gmail on the public mirror, with
+a narrow operator-address allowance on author/committer) and
+`scripts/public_release/check_commit_identity.py` (stricter patterns on this
+repository, no operator-address allowance). See
+public-release/repo-strategy.md.
 
 GitHub Actions (`.github/workflows/ci.yml`) runs cheap gates on pull requests,
 affected tests on the merge queue, and the full suite nightly

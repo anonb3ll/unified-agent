@@ -135,7 +135,11 @@ progress through the wrapper. Read-only board/task/run resources
 [`storage.py`](../src/unified_agent/storage.py) owns the SQLite schema. The core
 tables store memory, tasks, plans, events, approvals, delegations, and indexes.
 The database uses WAL mode and FTS. Optional vector indexes improve semantic
-search. The relational data remains the source of truth.
+search. The relational data remains the source of truth. The HTTP hub keeps
+SQLite planner statistics current (`planner_stats.py`, `PRAGMA optimize` at
+start and every six hours) so tenant-column indexes on a private hub do not
+steal hot `event_log` lookups; see
+[database operations](database-operations.md#sqlite-planner-statistics).
 
 Each server uses its own `UA_HOME` directory. Two independent servers do not
 share memory or tasks. A remote client of one HTTP hub does share that hub's
