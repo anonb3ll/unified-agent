@@ -508,6 +508,37 @@ def http_graceful_shutdown_s() -> int:
     return value
 
 
+HTTP_TEARDOWN_TIMEOUT_DEFAULT_S = 8
+HTTP_TEARDOWN_TIMEOUT_MAX_S = 20
+
+
+def http_teardown_timeout_s() -> int:
+    """Seconds allowed for post-uvicorn teardown after SIGTERM (task #3047).
+
+    ``UA_HTTP_TEARDOWN_TIMEOUT_S``; default 8. After uvicorn finishes its
+    graceful shutdown on SIGTERM, a daemon watchdog gives ``finally`` cleanup,
+    ``atexit`` flushes and worker-thread joins this budget before dumping all
+    thread tracebacks via ``faulthandler`` and calling ``os._exit(0)``. Keeping
+    this bounded prevents systemd ``TimeoutStopSec=30`` / launchd
+    ``ExitTimeOut 30`` from silently SIGKILLing a hung post-serve teardown.
+    """
+    raw = os.environ.get("UA_HTTP_TEARDOWN_TIMEOUT_S", "").strip()
+    if not raw:
+        return HTTP_TEARDOWN_TIMEOUT_DEFAULT_S
+    try:
+        value = int(raw)
+    except ValueError:
+        raise ValueError(
+            f"UA_HTTP_TEARDOWN_TIMEOUT_S must be an integer number of seconds, got {raw!r}"
+        ) from None
+    if not 1 <= value <= HTTP_TEARDOWN_TIMEOUT_MAX_S:
+        raise ValueError(
+            f"UA_HTTP_TEARDOWN_TIMEOUT_S must be 1-{HTTP_TEARDOWN_TIMEOUT_MAX_S} seconds "
+            f"(leaving headroom under TimeoutStopSec/ExitTimeOut 30), got {value}"
+        )
+    return value
+
+
 def http_proxy_headers() -> bool:
     """Whether the TCP listener honours ``X-Forwarded-*`` (task #1892).
 

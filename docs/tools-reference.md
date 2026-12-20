@@ -1335,6 +1335,23 @@ the `unified-agent/review-head` check at every open PR head, returned as
 `review_head_posted` or `review_head_unchanged` (task #2320, see
 [automation.md](automation.md#the-unified-agentreview-head-check-2320)).
 
+Review reads over MCP (task #3020): `review_read_record(repo, number,
+head_sha, kind="steward-read", verdict="pass", from_sha=None, files=None,
+evidence_url=None, reader=None, dry_run=False)` records one explicit PR read
+in `review_reads` and publishes `unified-agent/review-head` for that head, for
+an agent that reaches the hub only over MCP and has no CLI bearer. It runs the
+same hub-side path as `POST /api/review/reads`
+(`review_cli.record_verified_read`), so the rules are the CLI's: the head must
+be the PR's live head; `kind` is `steward-read`, `human` (a human caller and
+`evidence_url`) or `delta-read` (`from_sha` with a full read recorded there
+that is an ancestor, `evidence_url`, a compare small enough to prove, and
+`files` naming every red-tier path the delta changed). The reader is the
+verified MCP caller; `reader` only fences, refusing the write when it names
+somebody else, and an unauthenticated session is refused. Only humans and
+`UA_REVIEW_READERS` may record. `dry_run` applies the refusals and writes
+nothing. See
+[automation.md](automation.md#shipping-preflight-head-moved-red-tier-hold-2259).
+
 Device acceptance (task #2112): `node_acceptance_start(node)` queues a
 harmless job on the ua-node, using the built-in `acceptance` backend (no model
 and no harness). The job has two items: one completes and one is cancelled by
@@ -2496,7 +2513,7 @@ A worktree that ran `uv sync` in itself is fine. Never `uv pip install -e` a
 worktree into the main checkout's `.venv`: services such as ua-node import
 through that venv, so a pointer left at `.worktrees/task-*` keeps them on that
 stale tree after main moves on. To repair: `uv sync` in the main checkout and
-restart the services that import it. See [COLLABORATION.md](COLLABORATION.md)
+restart the services that import it. See COLLABORATION.md
 and [troubleshooting](troubleshooting.md#doctor-reports-package_checkout-degraded).
 
 `agent_token_collisions` (task #1657) names the labels whose bearer the hub

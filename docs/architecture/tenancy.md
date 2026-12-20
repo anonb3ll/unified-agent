@@ -56,6 +56,10 @@ Create a new `partitioned` table with a nullable `org_id TEXT` column and
 `CREATE INDEX ... ON <table>(org_id)`, and stamp it from
 `edition.tenant_org_id()` at insert, the way `goals` and `plans` are in
 `storage.py`. A new partitioned table cannot join the pending lists.
+On a private hub those indexes are unselective (`org_id` is NULL). The HTTP
+hub runs `PRAGMA optimize` so the planner prefers channel and id indexes
+instead of walking the event log; see
+[database operations](../database-operations.md#sqlite-planner-statistics).
 The [chokepoint](#the-sentinel-and-the-chokepoint-slice-3) picks it up from the
 inventory. Open the hub store through `storage.connect` or
 `org_partition.open_store`, and compare with `org_id IS ?`, never `=`.

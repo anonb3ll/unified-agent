@@ -214,7 +214,8 @@ def _unit_environment_files(unit: str) -> list[Path]:
     return paths
 
 
-def _load_env_file(path: Path) -> dict[str, str]:
+def _load_env_file(path: Path, *, shell_sourced: bool = False) -> dict[str, str]:
+    """Read literal assignments without evaluating any shell expressions."""
     env: dict[str, str] = {}
     try:
         for line in path.read_text(encoding="utf-8").splitlines():
@@ -228,6 +229,18 @@ def _load_env_file(path: Path) -> dict[str, str]:
                 # '/home/x/it'"'"'s ws' round-trips instead of being mangled
                 # by a naive quote-strip (tests/test_bootstrap.py).
                 try:
+                    if shell_sourced:
+                        # Only a new word can start a shell comment. shlex's
+                        # comments=True would also truncate URL fragments.
+                        # Keep the '=' so an empty assignment is a word too.
+                        lexer = shlex.shlex("=" + value, posix=True)
+                        lexer.whitespace_split = True
+                        lexer.commenters = ""
+                        word = next(lexer)
+                        rest = lexer.instream.read().lstrip()
+                        if not rest or rest.startswith("#"):
+                            env[key.strip()] = word[1:]
+                            continue
                     parts = shlex.split(value)
                 except ValueError:
                     parts = []
@@ -268,7 +281,7 @@ def _service_env(unit: str) -> dict[str, str] | None:
             if not determined:
                 return None
         for env_path in readable:
-            env.update(_load_env_file(env_path))
+            env.update(_load_env_file(env_path, shell_sourced=True))
         env.update(launcher_exports)
         return env
     env = {}
@@ -442,8 +455,12 @@ def _active_executor_check() -> dict:
             gate,
         )
 
+    # The hub URL the EXECUTOR uses, from its unit environment, like the label and
+    # token above. config.http_hub_url alone reads os.environ: the hub process or a
+    # shell, neither of which carries the executor's UA_HTTP_HUB_URL (task #3109).
+    unit_hub_url = (_service_env(unit) or {}).get("UA_HTTP_HUB_URL", "").strip()
     try:
-        hub_url = config.http_hub_url(agent_label)
+        hub_url = config.http_hub_url(agent_label, unit_hub_url or None)
     except RuntimeError as exc:
         return _check("active_executor_service", "MISCONFIGURED", f"{display}: {exc}", gate)
 

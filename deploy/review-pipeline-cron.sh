@@ -86,8 +86,23 @@ if [ "${UA_REVIEW_DRY_RUN:-0}" = "1" ]; then
     cmd+=(--dry-run)
 fi
 
-out=$("${cmd[@]}" 2>&1)
+# Time limit (task #2924): one scan once ran for 27 days at ~100% CPU on the
+# hub host. The default allows several pytest gates (each up to
+# UA_REVIEW_PYTEST_TIMEOUT_S, default 1800 s) in one scan. Without a
+# `timeout` binary (stock macOS lacks one; Homebrew coreutils ships it), the
+# scan runs unbounded as before.
+scan_timeout="${UA_REVIEW_SCAN_TIMEOUT_S:-14400}"
+if command -v timeout >/dev/null 2>&1; then
+    cmd=(timeout -k 60 "$scan_timeout" "${cmd[@]}")
+fi
+
+# Keep stderr out of the JSON on stdout (task #2924): a warning on stderr made
+# a good scan log "unable to parse output".
+errf=$(mktemp "${TMPDIR:-/tmp}/review-scan-err.XXXXXX")
+out=$("${cmd[@]}" 2>"$errf")
 rc=$?
+err_tail=$(tail -c 400 "$errf" 2>/dev/null | tr '\n' ' ')
+rm -f "$errf"
 
 have_jq=0
 command -v jq >/dev/null 2>&1 && have_jq=1
@@ -143,9 +158,13 @@ case "$rc" in
             summary="candidates failed or need review (jq unavailable for detail)"
         fi
         ;;
+    124|137)
+        level="FAIL"
+        summary="scan-timeout after ${scan_timeout}s"
+        ;;
     *)
         level="FAIL"
-        summary="config-error"
+        summary="config-error (exit $rc)${err_tail:+: $err_tail}"
         ;;
 esac
 

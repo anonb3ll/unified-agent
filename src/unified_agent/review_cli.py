@@ -47,7 +47,10 @@ the hub; a shell on the hub is already operator-trusted, so it is recorded,
 not verified. On a hub client (``NO_LOCAL_MEMORY_DB``, or with ``--hub``) the
 command posts to the hub instead (task #2407). There the bearer decides the
 reader, and ``--reader`` is only a fence: the hub refuses the write when the
-credential is somebody else's.
+credential is somebody else's. An agent that reaches the hub only over MCP
+records the same read with ``coordination_manage(action="review_read_record")``
+(task #3020): the verified MCP caller is the reader, and both hub paths run
+``record_verified_read`` below, so the rules cannot drift apart.
 
 A recorded read publishes ``unified-agent/review-head`` for that head, locally
 and over the hub (task #2410). The Approval Ledger poll publishes open pull
@@ -59,6 +62,7 @@ false ERROR on the merged head. The publish is best-effort and reported as
 import argparse
 import contextlib
 import json
+import logging
 import os
 import shutil
 import sqlite3
@@ -72,6 +76,9 @@ from mcp.server.mcpserver.exceptions import ToolError
 from . import config, held_pr, post_init, reviewer, storage
 from .delegation_ledger_log import append_review_ledger
 from .storage import LiveStoreError, require_live_task_store
+from .tools import graph as graph_tools
+
+logger = logging.getLogger(__name__)
 
 # Verdicts that count as a clean pass for the exit-code gate.
 _OK_VERDICTS = {"merged", "dry-run-ok", "validated", "unchanged", "merged-upstream", "stale"}
@@ -345,6 +352,128 @@ def _publish_review_head(repo: str, number: int, head_sha: str) -> dict | None:
     except Exception as exc:  # noqa: BLE001 - reported, never allowed to undo the row
         print(f"warning: review-head publish failed: {type(exc).__name__}", file=sys.stderr)
         return {"status": "error", "error": type(exc).__name__}
+
+
+class ReadRefused(ToolError):
+    """An explicit read the hub refused, with the HTTP status the route answers.
+
+    A ``ToolError``, so the MCP action surfaces the same reason unchanged.
+    """
+
+    def __init__(self, message: str, status: int) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+#: What a verified hub caller may send for one read. ``reader`` is not among
+#: them: the caller is the reader, and ``expected_reader`` only fences.
+VERIFIED_READ_FIELDS = frozenset(
+    {
+        "repo",
+        "number",
+        "head_sha",
+        "kind",
+        "verdict",
+        "from_sha",
+        "files",
+        "evidence_url",
+        "expected_reader",
+        "dry_run",
+    }
+)
+
+
+def _publish_review_head_from_hub(fields: dict) -> dict:
+    """Best-effort ``unified-agent/review-head`` for a read the hub just committed.
+
+    The hub process already has ``service.env``, so unlike ``_publish_review_head``
+    this neither reads it nor prints. Never raises: the row is durable (task #2410).
+    """
+    from . import github_app_worker
+
+    try:
+        return github_app_worker.publish_review_head(
+            repo=fields["repo"], number=fields["number"], head_sha=fields["head_sha"]
+        )
+    except Exception as exc:  # noqa: BLE001 - the read is durable; this only reports
+        logger.warning("review-head publish after a recorded read failed: %s", type(exc).__name__)
+        return {"status": "error", "error": type(exc).__name__}
+
+
+def record_verified_read(identity: str, body: dict) -> dict:
+    """Record one explicit read as the verified hub caller ``identity``.
+
+    The single hub-side path behind ``POST /api/review/reads`` (task #2407) and
+    ``coordination_manage(action="review_read_record")`` over MCP (task #3020).
+    The reader is ``identity`` and is never taken from ``body``;
+    ``expected_reader`` only refuses a credential the caller did not mean to use.
+    Only humans and ``UA_REVIEW_READERS`` are admitted (``caller_refusal``), and
+    ``explicit_read_refusal`` applies the hub-shell CLI's live-head, delta-read
+    and red-tier coverage rules. Once the row commits, its head is published to
+    ``unified-agent/review-head`` (task #2410); a failed publish is reported in
+    ``review_head`` and never undoes the row.
+
+    Raises ``ReadRefused`` with the HTTP status the route answers. Blocking: it
+    asks GitHub, so an async caller runs it in a worker thread.
+    """
+    from . import review_reads
+
+    if "reader" in body:
+        raise ReadRefused("the reader is the authenticated identity; do not name one", 400)
+    unknown = sorted(set(body) - VERIFIED_READ_FIELDS)
+    if unknown:
+        raise ReadRefused(f"unknown field(s): {', '.join(unknown)[:200]}", 400)
+    expected = body.get("expected_reader")
+    if expected is not None and expected != identity:
+        raise ReadRefused(f"this credential is {identity!r}, not {str(expected)[:120]!r}", 403)
+    dry_run = body.get("dry_run", False)
+    if not isinstance(dry_run, bool):
+        raise ReadRefused("dry_run must be a boolean", 400)
+    kind = body.get("kind", review_reads.STEWARD_READ)
+    refused = review_reads.caller_refusal(identity, kind)
+    if refused:
+        raise ReadRefused(refused[:300], 403)
+    fields = {
+        "repo": body.get("repo"),
+        "number": body.get("number"),
+        "head_sha": body.get("head_sha"),
+        "kind": kind,
+        "reader": identity,
+        "verdict": body.get("verdict", "pass"),
+        "from_sha": body.get("from_sha"),
+        "files": body.get("files"),
+        "evidence_url": body.get("evidence_url"),
+    }
+    row_id = review_head = None
+    try:
+        reason = explicit_read_refusal(**fields)
+        if not reason and not dry_run:
+            row_id = review_reads.record(**fields)
+    except ValueError as exc:
+        raise ReadRefused(str(exc)[:500], 409) from exc
+    except (sqlite3.Error, LiveStoreError) as exc:
+        logger.warning("review read not recorded: %s", type(exc).__name__)
+        raise ReadRefused("could not record the read; try again", 503) from exc
+    if reason:
+        raise ReadRefused(reason[:500], 409)
+    if row_id is not None:
+        # Only after the row is durable: a publish failure must never lose it.
+        review_head = _publish_review_head_from_hub(fields)
+    return {
+        "status": "dry-run" if dry_run else "recorded",
+        "id": row_id,
+        "repo": fields["repo"],
+        "number": fields["number"],
+        "head_sha": fields["head_sha"],
+        "kind": kind,
+        "reader": identity,
+        "review_head": review_head,
+    }
+
+
+# coordination_manage's review_read_record runs the same recorder (task #3020).
+# tools.graph may not import this module, so the recorder installs itself there.
+graph_tools.install_review_read_recorder(record_verified_read)
 
 
 def _record_read(args: argparse.Namespace, *, dry_run: bool = False) -> int:

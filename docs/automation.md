@@ -30,7 +30,7 @@ does not satisfy the independent-review requirement. Sources: the cockpit's
 `docs/company/CHARTER.md` (Decision rights: *"Implementation, merging on green CI + one
 independent review, deploying"* → the claiming agent), `docs/company/OPERATING-SYSTEM.md`
 step 5, `conductor/workflow.md` (Code Review), and the 2026-09-23 amendment to Rule 5 in
-[COLLABORATION.md](COLLABORATION.md#rule-5--automated-review-flow). The ruling does
+COLLABORATION.md. The ruling does
 **not** cover:
 
 - **the pipeline or any scheduled job merging** — `reviewer.py` / `review_and_notify`
@@ -104,7 +104,7 @@ PR #1327 had an approval at its final head over an unread red-tier delta.
 | Kind | Writer | When |
 |---|---|---|
 | `policy` | review pipeline (`reviewer.py`), as `review-cron` | A `validated` verdict, only when the PR's live head is the validated head; otherwise the result carries `review_read.skipped` (`head-moved` or `head-lookup-failed`) |
-| `steward-read` / `human` / `delta-read` | `unified-agent-review record-read` | Explicitly, after the read, on the hub or from a hub client; `human` needs a human `--reader` and `--evidence-url` |
+| `steward-read` / `human` / `delta-read` | `unified-agent-review record-read`, or `coordination_manage` `review_read_record` over MCP | Explicitly, after the read, on the hub or from a hub client; `human` needs a human `--reader` and `--evidence-url` |
 
 The pipeline writer is best-effort after its verdict has committed, so a
 failed write is logged and surfaced but never loses the verdict.
@@ -160,6 +160,15 @@ applies the same refusals and returns the row id. The reader is the verified
 credential: `--reader` must match it, a body cannot name another, and only
 humans and `UA_REVIEW_READERS` (empty by default) are admitted.
 
+An agent that reaches the hub only over MCP has no CLI bearer. It records the
+same read with `coordination_manage(action="review_read_record", params={...})`
+(task #3020), with the route's fields (`repo`, `number`, `head_sha`, `kind`,
+`verdict`, `from_sha`, `files`, `evidence_url`, `dry_run`). Both run
+`review_cli.record_verified_read`, so the refusals, the allowlist and the
+`review-head` publish are the same. The reader is the verified MCP caller;
+the optional `reader` argument only fences, and an unauthenticated session is
+refused.
+
 Three ways a recorded history can pass, in order of strength:
 
 | `review_head.status` | Meaning |
@@ -210,9 +219,9 @@ A recorded read publishes its own head as well (task #2410,
 only, so a read recorded after the merge would otherwise leave a permanent
 false `error` on the merged head: the head had left the set, and nothing would
 recompute it.
-`POST /api/review/reads` and `record-read` on the hub publish the head once the
-row commits and report the outcome as `review_head` in the answer. `record-read`
-in a hub shell reads `$UA_HOME/service.env` for that one call, under whatever
+`POST /api/review/reads`, `review_read_record` over MCP and `record-read` on
+the hub publish the head once the row commits and report the outcome as
+`review_head` in the answer. `record-read` in a hub shell reads `$UA_HOME/service.env` for that one call, under whatever
 the shell already sets, so it publishes as the hub does (task #2418). That publish
 is best-effort — a failure is reported there and never discards the read.
 It answers as the poll does, the worst across every open pull request on that
@@ -768,15 +777,27 @@ Same conventions as `deploy/steward-audit-cron.sh` — **unchanged by the valida
 work**; the reconcile step and the new verdicts ride inside the `scan` subcommand it
 already calls:
 
-- runs `unified-agent-review scan` with `UA_WORKSPACE=$HOME/dev/agent` and
+- runs `unified-agent-review scan --json` with `UA_WORKSPACE=$HOME/dev/agent` and
   `UA_HOME` defaulting to `~/.unified_agent`
 - if `UA_HOME/NO_LOCAL_MEMORY_DB` exists, logs one `OK skipped` line and exits
   `0` without invoking the CLI (desktop post-cutover safety)
+- holds a flock on `$UA_HOME/review-pipeline.flock` so a slow scan that outlasts
+  the 15-minute timer cannot overlap a second scan (a direct
+  `unified-agent-review scan` or `task` bypasses the lock)
+- bounds the scan with `timeout -k 60` when that binary is on `PATH`
+  (`UA_REVIEW_SCAN_TIMEOUT_S`, default 14400 s / 4 h; task #2924). Stock macOS
+  has no `timeout`; without it the scan is unbounded. Expiry logs
+  `FAIL scan-timeout after <n>s`. The wrapper still exits 0, so the systemd
+  oneshot is not marked failed
+- parses **stdout only** as JSON. A warning on stderr no longer turns a good
+  scan into "unable to parse output". The last 400 bytes of stderr are
+  appended only to a `config-error` summary
 - appends one line per run to `$UA_HOME/review.log`
   (`<ts> OK|EVENTS|FAIL <summary>`); quiet runs stay one line
-- on any `red-tier` / `failed` verdict, appends the full findings to a dated note in
-  the vault inbox (`00 - Inbox/Review Pipeline YYYY-MM-DD.md`) so it surfaces in
-  Obsidian even if the iMessage push failed
+- on CLI exit 1 (`red-tier` / `failed` verdicts), appends the full findings to a
+  dated note in the vault inbox (`00 - Inbox/Review Pipeline YYYY-MM-DD.md`) so
+  it surfaces in Obsidian even if the iMessage push failed. A scan-timeout does
+  **not** write that note — watch `review.log`
 - install: prefer `ua-review-pipeline.timer` on the hub host; crontab form is
   `*/15 * * * * $HOME/dev/unified_agent/deploy/review-pipeline-cron.sh`
 

@@ -2249,7 +2249,7 @@ to `main` is expected to carry a changelog entry.*
   are first-class identities for attributed claims and completions. They skip
   task git worktrees and are not dispatch spawn targets. See
   [configuration.md](docs/configuration.md) and
-  [COLLABORATION.md](docs/COLLABORATION.md).
+  COLLABORATION.md.
 
 - **Governed LangGraph plan→build→verify→merge chain (UA #777).**
   `langgraph_workflow_run` runs a four-hop graph on the existing checkpoint

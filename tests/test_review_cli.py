@@ -991,6 +991,137 @@ def test_hub_keeps_the_read_when_the_publish_fails(read_hub, monkeypatch):
     assert _gate(H1)["status"] == "read-at-head"
 
 
+# ── record-read over MCP (task #3020) ────────────────────────────────────
+
+
+@pytest.fixture
+def mcp_read(isolated_env, tmp_path, monkeypatch):
+    """``coordination_manage(action="review_read_record")`` as a verified caller.
+
+    Returns ``record(caller, **params)``; ``caller=None`` is an unauthenticated
+    session. GitHub is stubbed as for the hub route: the live head is H1 and
+    the review-head publish is recorded in ``record.published``.
+    """
+    from unified_agent.tools import graph
+
+    monkeypatch.setenv("UA_POLICY_FILE", str(tmp_path / "policy.yaml"))
+    monkeypatch.setenv("UA_OPERATOR_LABEL", READ_OPERATOR)
+    monkeypatch.setenv("UA_REVIEW_READERS", "Desktop_Agent1")
+    monkeypatch.setattr(review_cli, "_live_pr_head", lambda repo, number: H1)
+    published: list[dict] = []
+
+    def publish(**kwargs):
+        published.append(kwargs)
+        return {"status": "review_head_posted", "conclusion": "success"}
+
+    monkeypatch.setattr(github_app_worker, "publish_review_head", publish)
+    storage.init_db()
+
+    def record(caller, **params):
+        token = config.agent_identity_var.set(caller)
+        try:
+            return graph.coordination_manage(
+                "review_read_record", {"repo": READ_REPO, "number": 123, "head_sha": H1, **params}
+            )
+        finally:
+            config.agent_identity_var.reset(token)
+
+    record.published = published
+    return record
+
+
+def test_mcp_records_a_read_as_the_verified_caller_through_the_route_path(mcp_read):
+    from unified_agent import post_init
+    from unified_agent.tools import graph
+
+    post_init.register_kernel_handlers()
+    assert graph._review_read_recorder is review_cli.record_verified_read
+
+    out = mcp_read("Desktop_Agent1", reader="Desktop_Agent1")
+    [row] = review_reads.for_pr(READ_REPO, 123)
+    assert (out["status"], out["id"], out["reader"]) == ("recorded", row["id"], "Desktop_Agent1")
+    assert (row["kind"], row["reader"], row["verdict"]) == (
+        review_reads.STEWARD_READ,
+        "Desktop_Agent1",
+        "pass",
+    )
+    assert mcp_read.published == [{"repo": READ_REPO, "number": 123, "head_sha": H1}]
+    assert out["review_head"] == {"status": "review_head_posted", "conclusion": "success"}
+    assert _gate(H1)["status"] == "read-at-head"
+
+
+@pytest.mark.parametrize(
+    "caller, params, message",
+    [
+        # No verified identity: never fall back to a claimed label.
+        (None, {"reader": "Desktop_Agent1"}, "verified hub caller"),
+        # ``reader`` only fences the verified caller.
+        ("Desktop_Agent1", {"reader": "Desktop_Agent5"}, "Desktop_Agent5"),
+        # Only humans and UA_REVIEW_READERS record.
+        ("Desktop_Agent2", {}, "UA_REVIEW_READERS"),
+        ("Desktop_Agent1", {"kind": review_reads.POLICY}, "kind must be one of"),
+        ("Desktop_Agent1", {"kind": review_reads.HUMAN, "evidence_url": "u"}, "not a human"),
+    ],
+)
+def test_mcp_refuses_an_unverified_misattributed_or_unlisted_read(
+    mcp_read, caller, params, message
+):
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    with pytest.raises(ToolError, match=message):
+        mcp_read(caller, **params)
+    assert review_reads.for_pr(READ_REPO, 123) == []
+    assert mcp_read.published == []
+
+
+def test_mcp_refuses_a_read_at_a_head_that_is_not_live(mcp_read, monkeypatch):
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    monkeypatch.setattr(review_cli, "_live_pr_head", lambda repo, number: H2)
+    with pytest.raises(ToolError, match="is not the pull request's current head"):
+        mcp_read("Desktop_Agent1")
+    assert review_reads.for_pr(READ_REPO, 123) == []
+    assert mcp_read.published == []
+
+
+def test_mcp_applies_the_delta_read_red_tier_coverage_and_dry_run(mcp_read, monkeypatch):
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    assert mcp_read("Desktop_Agent1")["status"] == "recorded"
+    monkeypatch.setattr(review_cli, "_live_pr_head", lambda repo, number: H2)
+    monkeypatch.setattr(review_cli, "_delta_paths", lambda repo, base, head: ["deploy/x.sh"])
+    delta = {
+        "head_sha": H2,
+        "kind": review_reads.DELTA_READ,
+        "from_sha": H1,
+        "evidence_url": "https://example.invalid/pull/123#c1",
+    }
+    with pytest.raises(ToolError, match="does not name red-tier deploy/x.sh"):
+        mcp_read("Desktop_Agent1", **delta, files=["src/a.py"])
+    dry = mcp_read("Desktop_Agent1", **delta, files=["deploy/x.sh"], dry_run=True)
+    assert (dry["status"], dry["id"], dry["review_head"]) == ("dry-run", None, None)
+    assert {r["kind"] for r in review_reads.for_pr(READ_REPO, 123)} == {review_reads.STEWARD_READ}
+    assert mcp_read("Desktop_Agent1", **delta, files=["deploy/x.sh"])["status"] == "recorded"
+    assert {r["kind"] for r in review_reads.for_pr(READ_REPO, 123)} == {
+        review_reads.STEWARD_READ,
+        review_reads.DELTA_READ,
+    }
+    assert [p["head_sha"] for p in mcp_read.published] == [H1, H2]
+
+
+def test_mcp_review_read_action_keeps_the_coordination_profile_ceiling():
+    from unified_agent import profiles
+
+    def allowed(profile):
+        return profiles.consolidated_action_is_allowed_for(
+            profile, "coordination_manage", "review_read_record"
+        )
+
+    # The same ceiling as the manager's other actions; UA_REVIEW_READERS still decides.
+    assert all(allowed(p) for p in (profiles.DEVELOPER, profiles.CTO, profiles.CHIEF_OF_STAFF))
+    assert not any(allowed(p) for p in (profiles.RESEARCH, profiles.PUBLIC, profiles.OPERATOR))
+
+
 @pytest.fixture
 def read_client(isolated_env, monkeypatch):
     """A hub client: the retired-store marker present, the hub answered by a mock."""

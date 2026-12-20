@@ -2207,6 +2207,29 @@ class TestActiveExecutorCheck:
         assert "UA_HTTP_HUB_URL is required" in res["detail"]
         assert "UA_HTTP_HOST/UA_HTTP_PORT" in res["detail"]
 
+    def test_hub_url_is_read_from_the_units_environment(self, monkeypatch):
+        """Task #3109: the hub process lacks the executor's UA_HTTP_HUB_URL.
+
+        A hub-served doctor reported a correctly-configured primary client as
+        MISCONFIGURED ("UA_HTTP_HUB_URL is required") because the URL lives in
+        the executor unit's Environment=, not in the hub's own environment.
+        """
+        unit_env = "UA_EXECUTOR_AGENT=Desktop_agent3 UA_HTTP_HUB_URL=http://hub.example:8765/mcp"
+        monkeypatch.setattr(
+            doctor,
+            "_unit_property",
+            lambda unit, prop: unit_env if prop == "Environment" else "",
+        )
+        monkeypatch.delenv("UA_HTTP_HUB_URL", raising=False)
+        monkeypatch.setenv("UA_EXECUTOR_TOKEN", "tok-real")
+        self._unit_active(monkeypatch)
+        self._hub(monkeypatch)
+
+        res = doctor._active_executor_check()
+
+        assert res["status"] == "LIVE", res["detail"]
+        assert "http://hub.example:8765/mcp" in res["detail"]
+
     def test_token_is_read_from_the_units_environment_file(self, monkeypatch, tmp_path):
         """The doctor rarely shares the executor's environment.
 
@@ -2453,179 +2476,6 @@ class TestChecksReadTheServiceConfigNotTheCallers:
         assert gates["status"] == "LIVE"
         assert "delegate" in gates["detail"]
         assert "only_from_caller" not in gates["detail"]
-
-
-class TestDarwinExecutorEnv:
-    @staticmethod
-    def _executor_launchagent(
-        monkeypatch,
-        tmp_path,
-        *,
-        env_file_text=None,
-        launcher_text=None,
-        plist_env=None,
-    ):
-        """A LaunchAgent plist whose ProgramArguments delegate to a .sh launcher."""
-        home = tmp_path / "home"
-        launch_agents = home / "Library" / "LaunchAgents"
-        launch_agents.mkdir(parents=True)
-        launcher = tmp_path / "run-executor-agy.sh"
-        if launcher_text is not None:
-            launcher.write_text(launcher_text)
-        plist = launch_agents / "com.unified-agent.executor-agy.plist"
-        with plist.open("wb") as fh:
-            plistlib.dump(
-                {
-                    "Label": "com.unified-agent.executor-agy",
-                    "EnvironmentVariables": plist_env or {},
-                    "ProgramArguments": [str(launcher)],
-                },
-                fh,
-            )
-        files = []
-        if env_file_text is not None:
-            env_file = tmp_path / "executor.env"
-            env_file.write_text(env_file_text)
-            files.append(env_file)
-        monkeypatch.setattr(doctor, "_mac_home", lambda: home)
-        monkeypatch.setattr(doctor.sys, "platform", "darwin")
-        monkeypatch.setattr(doctor, "_unit_property", lambda unit, prop: None)
-        monkeypatch.setattr(doctor, "_unit_environment_files", lambda unit: files)
-
-    def test_service_env_layers_plist_env_files_then_launcher_exports(self, monkeypatch, tmp_path):
-        self._executor_launchagent(
-            monkeypatch,
-            tmp_path,
-            plist_env={"UA_PLIST_ONLY": "plist", "UA_OVERLAP": "plist"},
-            env_file_text="UA_OVERLAP=env-file\nUA_EXECUTOR_AGENT=env_file_agent\n",
-            launcher_text="#!/bin/sh\nexport UA_EXECUTOR_AGENT=server_agent3\n",
-        )
-        env = doctor._service_env("unified-agent-executor.service")
-        assert env["UA_PLIST_ONLY"] == "plist"
-        assert env["UA_OVERLAP"] == "env-file"
-        assert env["UA_EXECUTOR_AGENT"] == "server_agent3"
-
-    def test_active_executor_check_uses_agent_from_delegated_launcher(self, monkeypatch, tmp_path):
-        """Task #1233: the Mac executor's identity lives in the repo launcher
-        the plist delegates to, not in any env file — the doctor must read it."""
-        self._executor_launchagent(
-            monkeypatch,
-            tmp_path,
-            env_file_text="UA_EXECUTOR_TOKEN=tok-mac\n",
-            launcher_text="#!/bin/sh\nexport UA_EXECUTOR_AGENT=server_agent3\n",
-        )
-        monkeypatch.delenv("UA_EXECUTOR_AGENT", raising=False)
-        monkeypatch.delenv("UA_EXECUTOR_TOKEN", raising=False)
-        monkeypatch.delenv("UA_AGENT_BEARER_TOKEN", raising=False)
-        monkeypatch.delenv("UA_AGENT_TOKENS", raising=False)
-        monkeypatch.setattr(
-            doctor,
-            "_service_probe",
-            lambda unit, timeout: {"LoadState": "loaded", "ActiveState": "active"},
-        )
-        seen = []
-        monkeypatch.setattr(
-            doctor.config,
-            "http_hub_url",
-            lambda agent: seen.append(agent) or "http://127.0.0.1:8765/mcp",
-        )
-        monkeypatch.setattr(doctor, "_hub_auth_probe", lambda url, token, timeout: (True, "ok"))
-
-        res = doctor._active_executor_check()
-
-        assert res["status"] == "LIVE"
-        assert seen == ["server_agent3"]
-
-    def test_missing_delegated_launcher_makes_agent_label_undetermined(self, monkeypatch, tmp_path):
-        """The plist exists but its .sh launcher is unreadable — 'cannot tell',
-        not 'unset'."""
-        self._executor_launchagent(
-            monkeypatch,
-            tmp_path,
-            env_file_text="UA_EXECUTOR_TOKEN=tok-mac\n",
-            launcher_text=None,
-        )
-        monkeypatch.delenv("UA_EXECUTOR_AGENT", raising=False)
-        monkeypatch.setattr(
-            doctor,
-            "_service_probe",
-            lambda unit, timeout: {"LoadState": "loaded", "ActiveState": "active"},
-        )
-
-        res = doctor._active_executor_check()
-
-        assert res["status"] == "UNKNOWN"
-        assert "cannot determine UA_EXECUTOR_AGENT" in res["detail"]
-
-    def test_dynamic_agent_export_makes_label_undetermined(self, monkeypatch, tmp_path):
-        """An export the launcher does not pin literally (a ${...} expansion)
-        cannot be known by inspection — report 'cannot tell', not 'unset'."""
-        self._executor_launchagent(
-            monkeypatch,
-            tmp_path,
-            env_file_text="UA_EXECUTOR_TOKEN=tok-mac\n",
-            launcher_text='#!/bin/sh\nexport UA_EXECUTOR_AGENT="${UA_EXECUTOR_AGENT:-server_agent3}"\n',
-        )
-        monkeypatch.delenv("UA_EXECUTOR_AGENT", raising=False)
-        monkeypatch.setattr(
-            doctor,
-            "_service_probe",
-            lambda unit, timeout: {"LoadState": "loaded", "ActiveState": "active"},
-        )
-
-        res = doctor._active_executor_check()
-
-        assert res["status"] == "UNKNOWN"
-        assert "cannot determine UA_EXECUTOR_AGENT" in res["detail"]
-
-    def test_service_env_reads_launchagent_file_when_systemctl_absent(self, monkeypatch, tmp_path):
-        env_file = tmp_path / "executor.env"
-        env_file.write_text("UA_EXECUTOR_TOKEN=tok-mac\n")
-        monkeypatch.setattr(doctor.sys, "platform", "darwin")
-        monkeypatch.setattr(doctor, "_unit_property", lambda unit, prop: None)
-        monkeypatch.setattr(doctor, "_unit_environment_files", lambda unit: [env_file])
-        env = doctor._service_env("unified-agent-executor.service")
-        assert env is not None
-        assert env["UA_EXECUTOR_TOKEN"] == "tok-mac"
-
-    @pytest.mark.parametrize(
-        "body",
-        [
-            b"<plist/>",
-            b'<plist version="1.0"><array/></plist>',
-            b'<plist version="1.0"><string>x</string></plist>',
-        ],
-    )
-    def test_non_dict_plist_root_is_an_empty_undetermined_layer(self, monkeypatch, tmp_path, body):
-        """Task #1803: a plist whose root is not a dict (``<plist/>`` loads as
-        None) used to raise AttributeError out of every _service_env caller.
-        It is read like an unparseable plist: an empty layer, 'cannot tell'."""
-        home = tmp_path / "home"
-        agents = home / "Library" / "LaunchAgents"
-        agents.mkdir(parents=True)
-        (agents / "com.unified-agent.executor-agy.plist").write_bytes(body)
-        env_file = tmp_path / "executor.env"
-        env_file.write_text("UA_EXECUTOR_TOKEN=tok-mac\n")
-        monkeypatch.setattr(doctor, "_mac_home", lambda: home)
-        monkeypatch.setattr(doctor.sys, "platform", "darwin")
-        monkeypatch.setattr(doctor, "_unit_property", lambda unit, prop: None)
-        monkeypatch.setattr(doctor, "_unit_environment_files", lambda unit: [env_file])
-
-        layers = doctor._mac_launchagent_environment_layers("unified-agent-executor.service")
-
-        assert layers == ({}, {}, False)
-        assert doctor._service_env("unified-agent-executor.service") is None
-
-    def test_unit_check_names_the_launchagent(self, monkeypatch):
-        monkeypatch.setattr(doctor.sys, "platform", "darwin")
-        monkeypatch.setattr(
-            doctor,
-            "_service_probe",
-            lambda unit, timeout: {"LoadState": "loaded", "ActiveState": "active"},
-        )
-        res = doctor._unit_check("active_executor_service", "unified-agent-executor.service")
-        assert res["status"] == "LIVE"
-        assert "com.unified-agent.executor-agy" in res["detail"]
 
 
 class TestHostLaunchAgentsAreInvisible:

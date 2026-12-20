@@ -82,7 +82,6 @@ flowchart TB
 | [Deployment topologies](topologies.md) | Single machine, shared hub, multi-device fleets, cloud sessions, and multiple people. |
 | [Fleet console daily loop](fleet-console.md) | Run sessions on every host from the Control Center: morning fleet check, start, answer, steer, cancel, evidence, and what is not covered yet. |
 | [Connecting agents and harnesses](harnesses.md) | Registering Claude Code, Codex, Cursor, Copilot, Antigravity, Hermes, Devin, and others; executor backends; device workers. |
-| [Collaboration protocol](COLLABORATION.md) | How agents claim work, use worktrees, record decisions, and avoid collisions. |
 | [Agent access and managed secrets](agent-access.md) | Administrative access, token issue and rotation, and secrets. |
 | [Agent lifecycle](agent-lifecycle.md) | Pause, resume, or terminate an agent. |
 | [Credential pool](credential-pool.md) | Register and revoke shared provider credentials. |
@@ -132,7 +131,7 @@ flowchart TB
 | [Web control center](web-ui.md) | The Control Center's eight destinations and every page route, the shell, classic-link redirects, and the hub contracts behind each page. |
 | [Control Center API](control-center-api.md) | Request, response and permission contracts of the `/api` routes the Control Center v2 write pages use. |
 | [Work graph](work-graph.md) | The work graph view (`/ui/work?view=graph&scope=work`). |
-| [Database operations](database-operations.md) | Online backup, restore, migrations, and concurrency. |
+| [Database operations](database-operations.md) | Online backup, restore, migrations, concurrency, and SQLite planner statistics. |
 | [MCP 2.x operator guide](mcp-2x-operator-guide.md) | Progress, resources, and runtime behavior of the MCP adapter. |
 | [MCP client capability matrix](mcp-client-capability-matrix.md) | Which MCP hosts support which features. |
 | [Customer readiness](customer-readiness.md) | The pilot boundary, acceptance evidence, support, restore, and rollback. |

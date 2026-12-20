@@ -78,6 +78,7 @@ modules = [
     "personas",
     "pilot_auth",  # by role: WorkOS session verification identity_core builds on
     "plan_usage_limit",
+    "planner_stats",  # by role: keeps SQLite planner statistics current for storage (#2993)
     "policy",
     "profiles",
     "project_bindings",

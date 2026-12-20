@@ -269,3 +269,41 @@ When the Mac is lost and a desktop (or new host) must become the hub:
 Do **not** automate steps 1–6. The DoD for #1197 is deliberately that this
 stays a runbook: promotion automation is how cold standbys become split-brain
 incidents.
+
+## SQLite planner statistics
+
+Without `sqlite_stat1`, SQLite guesses index selectivity. On a private hub
+almost every `event_log` row has `org_id IS NULL`, so `idx_event_log_org_id`
+(added with the other partition indexes in `storage._add_org_id_columns`)
+looks cheap for any `org_id IS ?` predicate. Lookups that also filter on
+`channel`, such as `agent_lifecycle._latest`, then walk hundreds of thousands
+of rows **inside a write transaction**. That pegs a CPU core and makes other
+writers hit `database is locked` (task #2993).
+
+The HTTP hub therefore runs `PRAGMA optimize` once before it starts serving
+(in the calling thread, so the pass never holds the write lock against live
+requests) and every six hours after that (`planner_stats`, started from
+`server._serve_http_hub`). Each pass sets `PRAGMA analysis_limit=1000` so
+ANALYZE samples indexes instead of scanning whole tables, then
+`PRAGMA optimize=0x10002` (consider every table, not only those this
+connection has used, and ANALYZE where statistics are missing or stale). A
+refresh never raises: a store that cannot open, or a `sqlite3.Error`, is a
+warning and `False`. Stdio transports and CLI commands do not start the
+thread.
+
+| Knob | Default | Effect |
+|---|---|---|
+| `UA_PLANNER_STATS_REFRESH_S` | `21600` | Seconds between passes. `0` (or a negative integer) turns the thread off. A non-integer value keeps the default. |
+
+There is no CLI. A one-shot refresh from an operator shell is:
+
+```python
+from unified_agent import planner_stats
+
+planner_stats.refresh()
+```
+
+Confirm statistics exist with
+`SELECT tbl, idx, stat FROM sqlite_stat1 WHERE tbl='event_log';` on a
+read-only copy of `memory.db`. See
+[troubleshooting](troubleshooting.md#hub-cpu-pegged-or-database-is-locked).

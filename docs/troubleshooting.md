@@ -312,6 +312,73 @@ call, must hit the session and must not contain `unreachable`. Transport
 session, or reconnect the MCP server. unified-agent itself does not need a
 restart.
 
+## Hub CPU pegged or `database is locked`
+
+**Symptom:** the HTTP hub holds one CPU core for hours. Other writers
+(`unified-agent db backup`, a review scan, an executor) fail with
+`sqlite3.OperationalError: database is locked`. `EXPLAIN QUERY PLAN` on a
+lifecycle lookup such as `agent_lifecycle._latest` shows
+`idx_event_log_org_id` instead of `idx_event_log_channel`.
+
+**Cause:** task #2993. On a private hub almost every `event_log` row has
+`org_id IS NULL`, so the partition index looks selective until SQLite has
+`sqlite_stat1`. Without those statistics, `org_id IS ?` AND `channel=?`
+walks hundreds of thousands of rows inside a write transaction.
+
+**Fix:** confirm the HTTP hub is running a build that includes
+`planner_stats.start()` (the thread name is `ua-planner-stats`). Leave
+`UA_PLANNER_STATS_REFRESH_S` unset (default 6 h) or set it to a positive
+integer; `0` disables the refresh. A one-shot refresh:
+
+```python
+from unified_agent import planner_stats
+
+print(planner_stats.refresh())
+```
+
+Then `SELECT idx, stat FROM sqlite_stat1 WHERE tbl='event_log';` on a
+read-only copy of `memory.db`. Stdio MCP and CLI processes never start the
+thread. See
+[database operations](database-operations.md#sqlite-planner-statistics).
+
+## Review pipeline logs `FAIL scan-timeout`
+
+**Symptom:** `$UA_HOME/review.log` has
+`FAIL scan-timeout after 14400s` (or another number). The vault inbox has
+no matching `Review Pipeline YYYY-MM-DD.md` note. `systemctl --user status
+ua-review-pipeline.service` still shows success.
+
+**Cause:** task #2924. One scan ran for 27 days at ~100% CPU. The cron
+wrapper now runs `unified-agent-review scan` under `timeout -k 60` when
+that binary exists. The default `UA_REVIEW_SCAN_TIMEOUT_S` is 14400 (4 h),
+enough for several pytest gates at `UA_REVIEW_PYTEST_TIMEOUT_S` (1800 s).
+The wrapper always exits 0, and the vault inbox note is written only on
+CLI exit 1, so a timeout is easy to miss.
+
+**Fix:** read the tail of `review.log` and `journalctl --user -u
+ua-review-pipeline.service`. Raise `UA_REVIEW_SCAN_TIMEOUT_S` only if a
+legitimate scan needs more than 4 h. On macOS, install GNU `timeout`
+(`brew install coreutils` and put it on `PATH`); without it the bound is
+not applied and a hung scan holds `review-pipeline.flock` until the
+process dies, skipping later ticks. Kill the stuck process so the flock is
+released; do not delete the lock file while a live scan holds it. See
+[automation.md](automation.md#cron-wrapper-deployreview-pipeline-cronsh).
+
+## Review pipeline says "unable to parse output" after a good scan
+
+**Symptom:** `review.log` says `EVENTS review scan completed (unable to
+parse output)` even though the CLI printed valid JSON and exited 0.
+
+**Cause:** before task #2924 the wrapper captured stdout and stderr
+together, so a warning on stderr broke `jq`. Stderr now goes to a temp
+file.
+
+**Fix:** upgrade past that change. A remaining "unable to parse" line
+means stdout itself is not JSON (the CLI crashed after printing a
+traceback). Without `jq` the wrapper logs `jq unavailable for detail`
+instead. The last 400 bytes of stderr appear only on a `config-error`
+summary.
+
 ## Review pipeline cannot find a worktree
 
 **Symptom:** `unified-agent-review` or `git_merge_task` reports no matching
@@ -656,7 +723,7 @@ mode still claims and returns `wip_warnings`; hard mode and the per-agent cap
 refuse. A `laptop` (or other non-default) task also needs
 `expected_lane` matching that lane — omitting it looks like a claim-scope
 error, not a WIP error. The fleet message comes from `UA_FLEET_WIP_HARD_MAX`
-(default 3 × `UA_FLEET_WIP_MAX`), which counts live claims across all agents
+(default 2 × `UA_FLEET_WIP_MAX`, so 80), which counts live claims across all agents
 plus `doing` rows with no claimant written within the last hour;
 `observability_manage(action="runs_in_flight")` shows the count under
 `wip.fleet` and which path each run came through. A `high`-priority or
@@ -1141,6 +1208,29 @@ up to 32 characters match as before; a longer run is not a URL except for a
 tail that still looks like one. The change fails toward flagging rather than
 suppressing. See
 [security.md](security.md#untrusted-content-boundaries).
+
+## Redaction-fixture test still fails the audit as HIGH
+
+**Symptom:** a test that writes a short fixture value and asserts it is
+absent still reports `SECRETS-KEY` at high, so
+`unified-agent-audit --fail-on high` and the pre-commit gate fail.
+
+**Cause:** a nearby negative assertion only grades the finding `low` when
+it truly asserts that quoted value is absent. Task #2891 tightened three
+cases that used to look like an alibi: the quoted token is a prefix of a
+longer argument (`"v" + "-suffix"`), it is the first argument of
+`assertNotRegex`/`assertNotContains` (the haystack, not the absent text),
+or the assertion sits inside a `"""`/`'''` string or a `/* */` block. A
+comma inside a nested call (`assertNotRegex(render(out, "v"), …)`) is not
+the second-argument separator either.
+
+**Fix:** keep the assertion as real test code on a different line from the
+hit, with the fixture as the whole argument. For `assertNotRegex` and
+`assertNotContains`, put the absent value second
+(`assertNotRegex(out, "v")`). A comment, a string, or a concatenated
+argument keeps the finding high on purpose. Vendor-shaped values and
+values longer than 24 characters stay high even with a correct assertion.
+See [security.md](security.md#security_audit-rule-catalog).
 
 ## Skill-cluster proposal vanished, or the Inbox note was rewritten
 

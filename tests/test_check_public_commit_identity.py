@@ -162,6 +162,45 @@ def _main(repo: Path, digests: Path) -> int:
     return guard.main(args)
 
 
+def test_fork_pr_head_is_fetched_by_its_pull_ref(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A depth-1 checkout of a fork PR's merge commit has neither parent.
+
+    The base comes back from a branch of the origin. The fork's head is on no
+    branch there, only under the pull request's own ref.
+    """
+    env = _env(repo.parent) | {
+        "GIT_AUTHOR_NAME": GOOD[0],
+        "GIT_AUTHOR_EMAIL": GOOD[1],
+        "GIT_COMMITTER_NAME": GOOD[0],
+        "GIT_COMMITTER_EMAIL": GOOD[1],
+    }
+
+    def git(cwd: Path, *args: str) -> None:
+        subprocess.run(["git", *args], cwd=cwd, check=True, env=env, capture_output=True)
+
+    git(repo, "checkout", "-q", "-b", "fork")
+    head = _commit(repo, "from a fork", author=("Builder", OTHER))
+    git(repo, "update-ref", "refs/pull/7/head", head)
+    git(repo, "checkout", "-q", "--detach", "main")
+    git(repo, "merge", "-q", "--no-ff", "-m", "synthetic merge", "fork")
+    git(repo, "update-ref", "refs/pull/7/merge", "HEAD")
+    git(repo, "branch", "-q", "-D", "fork")
+
+    checkout = repo.parent / "checkout"
+    git(repo.parent, "init", "-q", str(checkout))
+    git(checkout, "remote", "add", "origin", repo.as_uri())
+    git(checkout, "fetch", "-q", "--depth=1", "origin", "refs/pull/7/merge")
+    git(checkout, "checkout", "-q", "FETCH_HEAD")
+    base = subprocess.run(
+        ["git", "rev-parse", "main"], cwd=repo, check=True, env=env, capture_output=True, text=True
+    ).stdout.strip()
+
+    monkeypatch.setenv("GITHUB_REF", "refs/pull/7/merge")
+    assert guard.check_range(checkout, base, head) == [f"{head} author-email gmail"]
+
+
 def test_main_exits_nonzero_and_prints_no_address(
     repo: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
