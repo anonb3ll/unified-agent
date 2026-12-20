@@ -134,11 +134,13 @@ def register_kernel_handlers() -> None:
 
     The kernel may not import its features, so each one registers itself with
     the kernel module that calls it: ``merge`` gives ``tools.git`` the merge
-    orchestrator, and ``github_app_fastpath`` gives ``tools.approvals`` the
-    ledger fast path. Every entry point that registers the default hooks gets
-    both, as it did when the kernel imported them itself.
+    orchestrator, ``github_app_fastpath`` gives ``tools.approvals`` the
+    ledger fast path, and ``review_cli`` gives ``tools.graph`` the review-read
+    recorder behind ``coordination_manage``'s ``review_read_record`` (#3020).
+    Every entry point that registers the default hooks gets all three, as it
+    did when the kernel imported them itself.
     """
-    from . import github_app_fastpath, merge  # noqa: F401
+    from . import github_app_fastpath, merge, review_cli  # noqa: F401
 
 
 def register_default_hooks() -> None:

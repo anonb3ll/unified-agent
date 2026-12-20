@@ -21,7 +21,7 @@ FROM ghcr.io/astral-sh/uv:${UV_VERSION}@sha256:df4cae8f3a96d175e2e5f992e59755000
 # then client, then web. Like CI, protocol and web use `npm ci` (web since task
 # #1293); client keeps `npm install` because its lockfile does not satisfy
 # `npm ci` (see the CI client job and tests/test_install_assets.py).
-FROM node:26-slim@sha256:abe7e5a82b61a8ef67b315b85497c9e65173387ccf2f4a029248184b8e020be5 AS web
+FROM node:26-slim@sha256:d1bc497dd8ceb2b022365a924f667bca16d1cfe64079911ede70f426a8346818 AS web
 WORKDIR /build
 COPY packages/protocol ./packages/protocol
 COPY packages/client ./packages/client

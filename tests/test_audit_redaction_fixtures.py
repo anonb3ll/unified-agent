@@ -368,6 +368,178 @@ class TestVendorShapesAreNeverFixtures:
         lines = ['x = "s3cret"', 'y = "s3cret"; assertNotIn("s3cret", out)']
         assert rules._asserted_absent(lines, 0, "s3cret", "tests/test_x.py", {1}) is False
 
+    @pytest.mark.parametrize(
+        ("assertion", "excused"),
+        [
+            # The value must be the whole argument, not a prefix of a longer one.
+            ('assertNotIn("s3cret" + "-suffix", out)', False),
+            ('expect(out).not.toContain("s3cret" + x)', False),
+            ('expect(out).not.toContain("s3cret")', True),
+            # assertNotRegex/assertNotContains take the absent value second.
+            ('assertNotRegex("s3cret", r"\\s")', False),
+            ('assertNotRegex(out, "s3cret")', True),
+            ('assertNotContains(response, "s3cret")', True),
+            ('assertNotContains("s3cret", x)', False),
+            # A comma inside a nested call is not the argument separator.
+            ('assertNotRegex(render(out, "s3cret"), r"x")', False),
+        ],
+    )
+    def test_only_a_real_absence_argument_excuses(self, assertion, excused):
+        # #2891: Macroscope findings on PR #1655's mirror sync.
+        lines = ['x = "s3cret"', assertion]
+        assert rules._asserted_absent(lines, 0, "s3cret", "tests/test_x.py", set()) is excused
+
+    def test_an_assertion_inside_a_multiline_string_or_comment_is_not_an_alibi(self):
+        for opener, closer in (('"""', '"""'), ("'''", "'''"), ("/*", "*/")):
+            lines = ['x = "s3cret"', f"doc = {opener}", 'assertNotIn("s3cret", out)', closer]
+            assert rules._asserted_absent(lines, 0, "s3cret", "tests/test_x.py", set()) is False
+        # Single-line block delimiters and internal quotes also stay non-code (#2892).
+        for line in (
+            '/* assertNotIn("s3cret", out) */',
+            'doc = """a " b; assertNotIn("s3cret", out)"""',
+            'doc = `a \\` expect(out).not.toContain("s3cret")`',
+            'doc = `${x} expect(out).not.toContain("s3cret")`',
+        ):
+            assert (
+                rules._asserted_absent(
+                    ['x = "s3cret"', line], 0, "s3cret", "tests/test_x.py", set()
+                )
+                is False
+            )
+        # A block that closes before the assertion line does not hide it.
+        lines = ['x = "s3cret"', '"""doc"""  # "it\'s"', 'assertNotIn("s3cret", out)']
+        assert rules._asserted_absent(lines, 0, "s3cret", "tests/test_x.py", set()) is True
+
+        # #2892 (a): multi-line JS/TS backtick template literals (escaped backticks,
+        # `${...}` interpolations, and `#` private fields).
+        for opener in (
+            "const doc = `",
+            "const doc = `hello \\`",
+            'const doc = `prefix ${"`"}',
+            "const doc = `prefix ${`inner`}",
+            "this.#doc = `",
+        ):
+            lines = ['const k = "s3cret";', opener, 'expect(out).not.toContain("s3cret");', "`;"]
+            assert (
+                rules._asserted_absent(lines, 0, "s3cret", "tests/redaction.test.ts", set())
+                is False
+            )
+        for lines in (
+            [
+                'const k = "s3cret";',
+                "const doc = `hello \\\\`;",
+                'expect(out).not.toContain("s3cret");',
+            ],
+            [
+                'const k = "s3cret";',
+                "const doc = `prefix ${x}`; expect(out).not.toContain(`s3cret`);",
+            ],
+            ['const k = "s3cret";', 'expect(this.#out).not.toContain("s3cret");'],
+            [
+                'const k = "s3cret";',
+                "// comment with ` and /*",
+                'expect(out).not.toContain("s3cret");',
+            ],
+        ):
+            assert (
+                rules._asserted_absent(lines, 0, "s3cret", "tests/redaction.test.ts", set()) is True
+            )
+
+        # #2892 (b): Rust raw strings (`r#"..."#`, `r##"..."##`, `br#"..."#`,
+        # `cr#"..."#`, `r"..."`), attributes, lifetimes, and nested block comments.
+        for opener, closer in (
+            ('let doc = r#"', '"#;'),
+            ('let doc = r##"has "# inside', '"##;'),
+            ('let doc = br#"', '"#;'),
+            ('let doc = cr#"', '"#;'),
+            ('let doc = r"', '";'),
+            ('#[allow(unused)] let doc = r#"', '"#;'),
+            ("fn f<'a>() { let doc = r#\"", '"#; }'),
+            ("/* outer /* inner */", "*/"),
+        ):
+            lines = ['let k = "s3cret";', opener, 'assert!(!out.contains("s3cret"));', closer]
+            assert (
+                rules._asserted_absent(lines, 0, "s3cret", "tests/redaction_test.rs", set())
+                is False
+            )
+        assert (
+            rules._asserted_absent(
+                ['let k = "s3cret";', 'let s = r#"assert!(!out.contains("s3cret"))"#;'],
+                0,
+                "s3cret",
+                "tests/redaction_test.rs",
+                set(),
+            )
+            is False
+        )
+        for lines in (
+            ['let k = "s3cret";', r'let s = r#"trailing \"#;', 'assert!(!out.contains("s3cret"));'],
+            ['let k = "s3cret";', 'let s = r#"/* "#; assert!(!out.contains("s3cret"));'],
+            ['let k = "s3cret";', 'let r#match = "ok";', 'assert!(!out.contains("s3cret"));'],
+            ['let k = "s3cret";', '#[allow(unused)] assert!(!out.contains("s3cret"));'],
+        ):
+            assert (
+                rules._asserted_absent(lines, 0, "s3cret", "tests/redaction_test.rs", set()) is True
+            )
+
+        # #2892 (c): `//` is floor division (not a comment) in Python-like files,
+        # while `#` stays a comment there; Go raw backticks have no backslash escapes.
+        py_floor_block = [
+            'x = "s3cret"',
+            'doc = (a // b, """',
+            'assertNotIn("s3cret", out)',
+            '""")',
+        ]
+        assert (
+            rules._asserted_absent(py_floor_block, 0, "s3cret", "tests/test_x.py", set()) is False
+        )
+        assert (
+            rules._asserted_absent(
+                ['x = "s3cret"', 'if a // b: assert "s3cret" not in out'],
+                0,
+                "s3cret",
+                "tests/test_x.py",
+                set(),
+            )
+            is True
+        )
+        assert (
+            rules._asserted_absent(
+                ['x = "s3cret"', r"s := `\`", 'assertNotIn("s3cret", out)'],
+                0,
+                "s3cret",
+                "tests/redaction_test.go",
+                set(),
+            )
+            is True
+        )
+        # Unknown suffixes reject both `#` and `//` comments in `_match_starts_code`
+        # without letting them hide a block opener in `_block_starts`.
+        for comment_line in ('# assertNotIn("s3cret", out)', '// assertNotIn("s3cret", out)'):
+            assert (
+                rules._asserted_absent(
+                    ['x = "s3cret"', comment_line], 0, "s3cret", "tests/fixtures.txt", set()
+                )
+                is False
+            )
+        # End-to-end check_secrets passes `relpath` into `_block_starts`.
+        for relpath, body in (
+            (
+                "tests/redaction.test.ts",
+                f'const api_key = "{VALUE}";\nconst doc = `\nexpect(out).not.toContain("{VALUE}");\n`;\n',
+            ),
+            (
+                "tests/redaction_test.rs",
+                f'let api_key = "{VALUE}";\nlet doc = r#"\nassert!(!out.contains("{VALUE}"));\n"#;\n',
+            ),
+            (
+                "tests/test_redaction.py",
+                f'api_key = "{VALUE}"\ndoc = (a // b, """\nassertNotIn("{VALUE}", out)\n""")\n',
+            ),
+        ):
+            found = list(rules.check_secrets(relpath, body))
+            assert [fd.severity for fd in found] == ["high"]
+
 
 class TestTrashAndCommentBounds:
     """The remaining round-4 cases: trash-only git bound, bare `if`, `//`."""

@@ -11,9 +11,11 @@ providers, swap the triggers between the two copies, set
 `check-success` conditions in `.mergify.yml` to the new provider's check names
 (the parity test pins them).
 
-Check names differ by provider. Actions posts the bare job name
-(`gates`, `full-verification`; the jobs that run only as cheap pull request
-checks carry a `PR / ` prefix, such as `PR / commit-identity`); Depot posted
+Check names differ by provider. Actions posts the job name (`gates`,
+`full-verification`). Every job but `gates` adds a `PR / ` prefix on an
+ordinary pull request, such as `PR / commit-identity`; on a Mergify batch,
+`merge_group`, the nightly schedule or a dispatch the name is bare, and
+`commit-identity` runs on all of those too. Depot posted
 `CI / full-verification`. `scripts/ci_changes.py ci_check_name` maps both to
 `CI / <job>` for the review gate. GitHub never counts a check run from a
 `workflow_dispatch` run toward a pull request's required checks, so a dispatch's
@@ -55,8 +57,10 @@ at most five minutes to fill a batch, and merges only after `gates` and
 `full-verification` succeed on the batch (the Actions check names; under
 Depot they were `CI / gates` and `CI / full-verification`). Mergify is not
 the steward's landing path: `steward-local-merge.sh` is, and the `main` ruleset
-also requires the `CI / full-verification` commit status that only a dispatch
-posts.
+also requires the `CI / full-verification` commit status from GitHub Actions,
+which a dispatch posts and a Mergify batch does not. (`scripts/cloud-ci.sh`,
+retired from the merge path, posts a status of the same name, but not as
+GitHub Actions.)
 
 A dispatched batch run also applies the held-despite-green rule (task #1260). The
 `gates` job finds every open PR labelled `held` whose head the batch contains,

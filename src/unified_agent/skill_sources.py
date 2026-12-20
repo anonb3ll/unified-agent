@@ -246,6 +246,7 @@ def _git(
         except OSError as exc:
             raise ToolError("git is not available on this host") from exc
         timer = threading.Timer(GIT_TIMEOUT, proc.kill)
+        timer.daemon = True
         timer.start()
         try:
             assert proc.stdout is not None

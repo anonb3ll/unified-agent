@@ -263,6 +263,7 @@ tests/test_harness_usage.py integration:dispatch+github+llm+node+telemetry
 tests/test_held_pr.py github
 tests/test_hermes_drift_check.py kernel
 tests/test_hermes_profile_control.py unresolved
+tests/test_hook_session_capture.py kernel
 tests/test_hook_usage_report.py unresolved
 tests/test_horizon2.py integration:cloud+telemetry
 tests/test_horizon2_tools.py cloud
@@ -421,6 +422,7 @@ tests/test_plan.py kernel
 tests/test_plan_preview.py github
 tests/test_plan_review_tenant_fence.py github
 tests/test_plan_tenant_fence.py integration:control-center+knowledge-jobs+llm
+tests/test_planner_stats.py kernel
 tests/test_planning_loop.py integration:auth+knowledge-jobs
 tests/test_platform_cli.py integration:audit+auth+chat-bridges+cloud+control-center+dev-tools+dispatch+github+knowledge-jobs+llm+node+retrieval+skills+telemetry
 tests/test_platform_readers.py control-center

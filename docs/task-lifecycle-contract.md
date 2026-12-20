@@ -538,7 +538,7 @@ the security boundary (`SECURITY.md`, `security/`, `security.py`,
 evidence and authority surfaces (`affected_tests.py`, `cycle_eligibility.py`,
 `policy.py`, `audit/rules.py`, CI workflows). Matched by
 `cycle_eligibility._is_red_tier`. Docs and changelog fragments are not
-red-tier. Mirrored in [COLLABORATION.md](COLLABORATION.md#red-tier-files-require-human-approval).
+red-tier. Mirrored in COLLABORATION.md.
 Note that **this entire Phase-0 program touches red-tier paths by definition**
 — §1 changes `storage.py` and §2.5 changes agent-behavior docs, and §3's
 identity work touches `safety.py` and `config.py`. No part of the

@@ -1,6 +1,7 @@
 """Safe execution-graph dependency and handoff operations."""
 
 import inspect
+from collections.abc import Callable
 
 from mcp.server.mcpserver.exceptions import ToolError
 
@@ -296,6 +297,66 @@ def approval_ledger_poll() -> dict:
     return github_app_worker.poll_now()
 
 
+#: The hub-side review-read recorder, ``review_cli.record_verified_read``, the
+#: one path ``POST /api/review/reads`` also runs (task #3020). This module sits
+#: below the CLI's GitHub lookups, so the recorder installs itself here when
+#: ``review_cli`` is imported (``post_init.register_kernel_handlers`` does that
+#: in every hub entry point) instead of being imported, as
+#: ``github_app_fastpath`` installs itself in ``tools.approvals`` (#2450).
+_review_read_recorder: Callable[[str, dict], dict] | None = None
+
+
+def install_review_read_recorder(recorder: Callable[[str, dict], dict]) -> None:
+    """Install the recorder behind ``review_read_record``. Idempotent."""
+    global _review_read_recorder
+    _review_read_recorder = recorder
+
+
+def review_read_record(
+    repo: str,
+    number: int,
+    head_sha: str,
+    kind: str = "steward-read",
+    verdict: str = "pass",
+    from_sha: str | None = None,
+    files: list[str] | None = None,
+    evidence_url: str | None = None,
+    reader: str | None = None,
+    dry_run: bool = False,
+) -> dict:
+    """Record one explicit PR review read as the verified caller (task #3020).
+
+    The MCP twin of ``POST /api/review/reads``, for an agent with no CLI bearer:
+    both run ``review_cli.record_verified_read`` (installed, not imported). The reader is the verified MCP
+    identity, never an argument; ``reader`` only fences, refusing the write when
+    it names somebody else. An unauthenticated call is refused rather than
+    falling back to a claimed label.
+    """
+    identity = config.verified_agent_identity()
+    if not identity:
+        raise ToolError(
+            "review_read_record needs a verified hub caller; the read is recorded as that "
+            "identity, so an unauthenticated session cannot record one"
+        )
+    recorder = _review_read_recorder
+    if recorder is None:
+        raise ToolError("review reads are not wired in this process; nothing was recorded")
+    body = {
+        "repo": repo,
+        "number": number,
+        "head_sha": head_sha,
+        "kind": kind,
+        "verdict": verdict,
+        "from_sha": from_sha,
+        "files": files,
+        "evidence_url": evidence_url,
+        "expected_reader": reader,
+        "dry_run": dry_run,
+    }
+    # A refusal is review_cli.ReadRefused, a ToolError carrying the route's reason.
+    return recorder(identity, body)
+
+
 def session_handoff_propose(
     session_id: str,
     done: list[str],
@@ -434,6 +495,9 @@ _COORDINATION_ACTIONS = {
     # Approval Ledger poll-now (task #1867): run the scheduled poll once now,
     # e.g. right after a push. Operators only; never resolves an approval.
     "approval_ledger_poll": approval_ledger_poll,
+    # Explicit review reads (task #3020): the MCP twin of POST /api/review/reads,
+    # recorded as the verified caller. Humans and UA_REVIEW_READERS only.
+    "review_read_record": review_read_record,
     # Device acceptance (task #2112): queue a ua-node's harmless acceptance job,
     # re-evaluate it, or read the outcome. Housed here for the same reason as the
     # families above: server.py's tool tuple stays untouched.
@@ -605,6 +669,19 @@ def coordination_manage(action: str, params: dict | None = None) -> dict:
     ``approval_ledger_poll`` () (task #1867) runs the scheduled Approval Ledger
     poll once now for every open PR head. Operators only; it requests rows and
     never resolves one.
+
+    Review reads (task #3020): ``review_read_record`` (repo, number, head_sha,
+    kind="steward-read", verdict="pass", from_sha=None, files=None,
+    evidence_url=None, reader=None, dry_run=False) records one explicit read
+    in ``review_reads`` and publishes ``unified-agent/review-head`` for that
+    head, as ``unified-agent-review record-read`` and ``POST /api/review/reads``
+    do. The reader is the verified caller; ``reader`` only fences. Only humans
+    and ``UA_REVIEW_READERS`` may record; ``kind`` is steward-read, human or
+    delta-read. Refused: a head that is not the PR's live head, a human row
+    without a human caller and ``evidence_url``, and a delta-read without
+    ``from_sha``, ``evidence_url``, a full read at ``from_sha`` that is an
+    ancestor, a provable compare, and ``files`` naming every red-tier path
+    the delta changed. ``dry_run`` applies the refusals and writes nothing.
 
     Device acceptance (task #2112, see ``node_acceptance``):
     ``node_acceptance_start`` (node) queues a harmless no-model job on a ua-node

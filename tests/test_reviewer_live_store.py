@@ -216,6 +216,40 @@ def test_cron_wrapper_single_instance_lock(tmp_path):
     assert not (ua_home / "review-pipeline.lock").exists()
 
 
+def _run_cron_with_stub(tmp_path, stub_body, extra_env=None):
+    ua_home = tmp_path / "ua_home"
+    ua_home.mkdir(exist_ok=True)
+    venv_bin = tmp_path / "dev" / "unified_agent" / ".venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    target = venv_bin / "unified-agent-review"
+    target.write_text("#!/bin/sh\n" + stub_body, encoding="utf-8")
+    target.chmod(0o755)
+    script = Path(__file__).resolve().parents[1] / "deploy" / "review-pipeline-cron.sh"
+    env = {**os.environ, "HOME": str(tmp_path), "UA_HOME": str(ua_home), **(extra_env or {})}
+    res = subprocess.run(["bash", str(script)], capture_output=True, text=True, env=env, timeout=30)
+    assert res.returncode == 0, res.stderr
+    return (ua_home / "review.log").read_text(encoding="utf-8")
+
+
+def test_cron_wrapper_ignores_scan_stderr_when_parsing(tmp_path):
+    """Task #2924: a warning on stderr must not turn a good scan into
+    'unable to parse output'; only stdout is the JSON."""
+    log = _run_cron_with_stub(tmp_path, "echo 'warning: noisy dependency' >&2\necho '[]'\nexit 0\n")
+    assert "OK no tasks waiting for review" in log
+    assert "unable to parse" not in log
+
+
+@pytest.mark.skipif(
+    subprocess.run(["sh", "-c", "command -v timeout"], capture_output=True).returncode != 0,
+    reason="no timeout binary on this host",
+)
+def test_cron_wrapper_times_out_a_hung_scan(tmp_path):
+    """Task #2924: one scan ran 27 days at ~100% CPU on the hub host. The
+    wrapper bounds it with UA_REVIEW_SCAN_TIMEOUT_S and logs scan-timeout."""
+    log = _run_cron_with_stub(tmp_path, "sleep 30\n", {"UA_REVIEW_SCAN_TIMEOUT_S": "1"})
+    assert "FAIL scan-timeout after 1s" in log
+
+
 # ── outcome classes (reconcile + validate path) ─────────────────────────────
 
 
