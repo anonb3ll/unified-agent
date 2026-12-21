@@ -34,6 +34,9 @@ on:
       - packages/*/package-lock.json
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 # One run per ref (#581, #1787): a newer push to main or a newer dispatch on
 # the same ref supersedes the older run, whose tree it contains.
 concurrency:

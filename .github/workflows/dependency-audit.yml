@@ -8,6 +8,9 @@ name: Dependency audit
 on:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 concurrency:
   # PR runs share a group so a superseded push cancels its predecessor.
   # Every other event gets a run-specific group.
