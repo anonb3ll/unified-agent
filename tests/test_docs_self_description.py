@@ -123,15 +123,24 @@ def test_conductor_product_card_describes_the_platform() -> None:
     assert "adapter" in product.lower()
 
 
+def _assert_ready_rule(name: str, text: str) -> None:
+    lowered = text.lower()
+    assert "coderabbit" not in lowered, name
+    assert "devin review is clean on that exact head" not in lowered, name
+    assert "ci is green" in lowered, name
+
+
+@needs_exported_paths(_REPO / "docs" / "COLLABORATION.md", repo=_REPO)
+def test_collaboration_doc_states_the_ready_rule() -> None:
+    """Private-only: the public export leaves this document out (#3179)."""
+    collab = (_REPO / "docs" / "COLLABORATION.md").read_text(encoding="utf-8")
+    _assert_ready_rule("docs/COLLABORATION.md", collab)
+
+
 def test_ready_is_ci_green_and_the_ledger() -> None:
     """Merge policy: ready is CI green on the head, and the Ledger."""
     automation = (_REPO / "docs" / "automation.md").read_text(encoding="utf-8")
-    collab = (_REPO / "docs" / "COLLABORATION.md").read_text(encoding="utf-8")
-    for name, text in (("docs/automation.md", automation), ("docs/COLLABORATION.md", collab)):
-        assert "coderabbit" not in text.lower(), name
-        lowered = text.lower()
-        assert "devin review is clean on that exact head" not in lowered, name
-        assert "ci is green" in lowered, name
+    _assert_ready_rule("docs/automation.md", automation)
     ready = automation.lower()
     assert "ci is green on that head" in ready
     assert "approval ledger has approved that head" in ready
