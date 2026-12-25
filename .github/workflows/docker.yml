@@ -35,6 +35,8 @@ jobs:
     # Docker access is root on the host, so image jobs never run on the shared
     # CI slots: GitHub-hosted unless a dedicated isolated runner is named.
     runs-on: ${{ vars.UA_CI_ISOLATED_RUNNER || 'ubuntu-latest' }}
+    permissions:
+      contents: read
     timeout-minutes: 20
     # Per-run names and a random loopback port, so parallel jobs on one
     # self-hosted machine never share a container, volume, tag or port (#1787).
