@@ -6,11 +6,20 @@
   var q = new URLSearchParams(location.search);
   var hub = q.get("hub") || "";
   var next = q.get("next") || "";
-  var hubOrigin;
-  try { hubOrigin = new URL(hub).origin; } catch (e) { hubOrigin = null; }
+  // Only http(s) URLs: the origin of a javascript: or data: URL is the string
+  // "null", so two of them would pass a plain origin comparison, and a blob: URL
+  // reports the origin it was made on.
+  function webUrl(value) {
+    try { var u = new URL(value); } catch (e) { return null; }
+    return u.protocol === "http:" || u.protocol === "https:" ? u : null;
+  }
+  var hubUrl = webUrl(hub);
+  var hubOrigin = hubUrl ? hubUrl.origin : null;
   // Only ever continue to a page on the hub this page was told about.
-  try { if (!hubOrigin || new URL(next).origin !== hubOrigin) next = hubOrigin ? hubOrigin + "/ui" : ""; }
-  catch (e) { next = hubOrigin ? hubOrigin + "/ui" : ""; }
+  var nextUrl = webUrl(next);
+  if (!hubOrigin) next = "";
+  else if (!nextUrl || nextUrl.origin !== hubOrigin) next = hubOrigin + "/ui";
+  else next = nextUrl.href;
 
   document.getElementById("hub").textContent = hubOrigin || "the hub (no URL configured)";
   var reason = q.get("reason");

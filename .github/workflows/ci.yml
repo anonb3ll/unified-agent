@@ -455,6 +455,8 @@ jobs:
     # A draft gets light checks only, like the other integration jobs.
     if: (needs.gates.outputs.full == 'true' || needs.gates.outputs.affected == 'true') && needs.gates.outputs.native == 'true'
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.UA_CI_RUNNER || 'ubuntu-latest' }}
+    permissions:
+      contents: read
     timeout-minutes: 20
     defaults:
       run:
