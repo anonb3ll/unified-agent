@@ -95,10 +95,11 @@ def test_direct_imports_are_declared():
     # that an untrusted PDF can trigger; see .github/dependency-audit-ignores.yml.
     # 6.21.4 closes the later 2026-11 pypdf advisories (CVE-2026-113786 through
     # CVE-2026-119209) that pip-audit reported against the 6.20.1 lock.
+    # 7.2.0 closes GHSA-vxwm-8m4v-3m2w (memory use through crafted CMap entries).
     pdf_extra = data["project"]["optional-dependencies"]["pdf"]
     dev = data["dependency-groups"]["dev"]
-    assert "pypdf>=6.21.4" in pdf_extra
-    assert "pypdf>=6.21.4" in dev
+    assert "pypdf>=7.2.0" in pdf_extra
+    assert "pypdf>=7.2.0" in dev
 
 
 def test_pdf_dependencies_are_dev_and_optional_for_documented_pytest():
