@@ -52,7 +52,7 @@ dependencies = [
 [project.optional-dependencies]
 # PDF fetch/export is optional in production. The dev group includes these
 # packages because the full documented pytest suite covers both behaviors.
-# 6.21.4 closes pypdf DoS advisories (memory, CPU, infinite loop) that
+# 7.2.0 closes pypdf DoS advisories (memory, CPU, infinite loop) that
 # web_fetch's confined worker (pdf_worker.py, task #1523) hits when it
 # extracts an untrusted PDF; the .github/dependency-audit-ignores.yml
 # temporary exceptions for pypdf==6.14.2 (task #852) are removed accordingly.
